@@ -1,30 +1,55 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use blit::{
-    FrameInfo, LogicalPoint, Size, Tree,
+    LogicalPoint,
     input::{Input, Key, KeyInput, Modifiers, MouseButton, ScrollPhase},
 };
-use blit_executor::LocalExecutor;
-use blit_profile::StageId;
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize as WindowSize, PhysicalPosition, PhysicalSize},
+    dpi::PhysicalPosition,
     event::{ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy as WinitEventLoopProxy},
     keyboard::{Key as WindowKey, NamedKey},
     platform::pump_events::{EventLoopExtPumpEvents, PumpStatus},
-    window::{Window, WindowId},
+    window::{WindowAttributes, WindowId},
 };
 
-use crate::{Application, Config, EventLoopProxy, GraphicsBackend, RunError, clipboard::Clipboard};
+use crate::{
+    Application, Config, EventLoopProxy, GraphicsBackend, RunError,
+    core::{Core, Flow, Stages, Wake},
+};
 
 pub enum Event<T> {
     Input(T),
     TasksReady,
     Paste(String),
+}
+
+/// abstracts the event loop's wake channel so both drivers can feed the same core
+pub(crate) enum Waker<T: 'static> {
+    Winit(WinitEventLoopProxy<Event<T>>),
+    #[cfg(feature = "layer-shell")]
+    Layer(smithay_client_toolkit::reexports::calloop::channel::Sender<Event<T>>),
+}
+
+impl<T> Clone for Waker<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Winit(proxy) => Self::Winit(proxy.clone()),
+            #[cfg(feature = "layer-shell")]
+            Self::Layer(sender) => Self::Layer(sender.clone()),
+        }
+    }
+}
+
+impl<T> Waker<T> {
+    pub fn send(&self, event: Event<T>) -> Result<(), Event<T>> {
+        match self {
+            Self::Winit(proxy) => proxy.send_event(event).map_err(|error| error.0),
+            #[cfg(feature = "layer-shell")]
+            Self::Layer(sender) => sender.send(event).map_err(|error| error.0),
+        }
+    }
 }
 
 pub fn run<A>(config: Config<A::Context>) -> Result<(), RunError>
@@ -47,12 +72,7 @@ pub struct Session<A: Application> {
 
 impl<A: Application> Session<A> {
     pub fn new(config: Config<A::Context>) -> Result<Self, RunError> {
-        let Config {
-            title,
-            width,
-            height,
-            mut context,
-        } = config;
+        let Config { window, mut context } = config;
         let desktop = context.as_mut();
         let stages = Stages {
             build: desktop.profiler.register("build"),
@@ -61,21 +81,16 @@ impl<A: Application> Session<A> {
         };
         desktop.graphics.register_profiler(&mut desktop.profiler);
         let event_loop = EventLoop::<Event<A::Input>>::with_user_event().build()?;
+        let waker = Waker::Winit(event_loop.create_proxy());
         let runner = Runner {
             state: Some(State::Pending(Box::new(Pending {
-                title,
-                width,
-                height,
+                window,
                 context,
                 stages,
-                input: EventLoopProxy {
-                    inner: event_loop.create_proxy(),
-                },
+                input: EventLoopProxy { inner: waker },
             }))),
-            inputs: Vec::new(),
+            window_id: None,
             cursor: None,
-            modifiers: Modifiers::NONE,
-            started_at: Instant::now(),
             error: None,
         };
         Ok(Self {
@@ -103,62 +118,21 @@ impl<A: Application> Session<A> {
 
 struct Runner<A: Application> {
     state: Option<State<A>>,
-    inputs: Vec<Input<f32>>,
+    window_id: Option<WindowId>,
     cursor: Option<PhysicalPosition<f64>>,
-    modifiers: Modifiers,
-    started_at: Instant,
     error: Option<RunError>,
 }
 
 enum State<A: Application> {
     Pending(Box<Pending<A>>),
-    Active(Box<Active<A>>),
+    Active(Core<A>),
 }
 
 struct Pending<A: Application> {
-    title: String,
-    width: u32,
-    height: u32,
+    window: WindowAttributes,
     context: A::Context,
     stages: Stages,
     input: EventLoopProxy<A::Input>,
-}
-
-struct Active<A: Application> {
-    app: A,
-    executor: LocalExecutor<A>,
-    context: A::Context,
-    stages: Stages,
-    tree: Tree<A::Context>,
-    proxy: WinitEventLoopProxy<Event<A::Input>>,
-    window: Arc<Window>,
-    ui_scale: f32,
-    render_deferred: bool,
-    occluded: bool,
-    suspended: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Stages {
-    build: StageId,
-    layout: StageId,
-    paint: StageId,
-}
-
-impl<A: Application> Active<A> {
-    fn scale(&self) -> f32 {
-        self.window.scale_factor() as f32 * self.ui_scale
-    }
-
-    fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), RunError> {
-        self.context.as_mut().graphics.resize(size)?;
-        self.render_deferred = self.occluded || size.width == 0 || size.height == 0;
-        if !self.render_deferred {
-            self.tree.request_frame();
-            self.window.request_redraw();
-        }
-        Ok(())
-    }
 }
 
 impl<A: Application> Runner<A> {
@@ -167,137 +141,15 @@ impl<A: Application> Runner<A> {
         event_loop.exit();
     }
 
-    fn push_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(Input::Text(pending)) = self.inputs.last_mut() {
-            pending.push_str(text);
-        } else {
-            self.inputs.push(Input::Text(text.into()));
-        }
-    }
-
-    fn push_input(&mut self, input: Input<f32>) {
-        if let Input::MouseMove { position, modifiers } = input
-            && let Some(Input::MouseMove {
-                position: pending,
-                modifiers: pending_modifiers,
-            }) = self.inputs.last_mut()
-        {
-            *pending = position;
-            *pending_modifiers = modifiers;
-        } else if let Input::Scroll {
-            position,
-            delta,
-            modifiers,
-            continuous,
-            phase,
-        } = input
-            && let Some(Input::Scroll {
-                position: pending_position,
-                delta: pending_delta,
-                modifiers: pending_modifiers,
-                continuous: pending_continuous,
-                phase: pending_phase,
-            }) = self.inputs.last_mut()
-            && *pending_modifiers == modifiers
-            && *pending_continuous == continuous
-            && *pending_phase == phase
-        {
-            *pending_position = position;
-            *pending_delta = LogicalPoint::new(pending_delta.x + delta.x, pending_delta.y + delta.y);
-        } else {
-            self.inputs.push(input);
-        }
-    }
-
-    fn cancel_inputs(&mut self) {
-        self.modifiers = Modifiers::NONE;
-        self.inputs.push(Input::Cancel);
-    }
-
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(State::Active(active)) = &mut self.state else {
-            return;
+        let result = match &mut self.state {
+            Some(State::Active(core)) => core.redraw(),
+            _ => return,
         };
-        let size = active.window.inner_size();
-        if active.suspended || active.occluded || size.width == 0 || size.height == 0 {
-            active.render_deferred = true;
-            return;
-        }
-        let time = self.started_at.elapsed();
-        let timer_due = active
-            .tree
-            .next_timer_deadline()
-            .is_some_and(|deadline| time >= deadline);
-        if self.inputs.is_empty()
-            && !active.tree.has_pending_redraw()
-            && !timer_due
-            && active.context.as_mut().pending_paste.is_none()
-        {
-            return;
-        }
-        let scale = active.scale();
-        let info = FrameInfo::new(Size::new(size.width as f32 / scale, size.height as f32 / scale));
-        let no_input = self.inputs.is_empty().then_some(Input::None);
-        let stages = active.stages;
-        {
-            let desktop = active.context.as_mut();
-            desktop.profiler.begin_frame(time);
-            desktop.graphics.reset_frame();
-        }
-        for input in self.inputs.drain(..).chain(no_input) {
-            active
-                .tree
-                .build(&mut active.context, info, time, input, |ui: blit::Ui<'_, A::Context>| {
-                    active.app.build(ui)
-                });
-            let desktop = active.context.as_mut();
-            desktop.pending_paste = None;
-            desktop.profiler.mark(stages.build, || self.started_at.elapsed());
-            if desktop.quit {
-                desktop.profiler.cancel_frame();
-                event_loop.exit();
-                return;
-            }
-            active.tree.layout(&mut active.context);
-            active
-                .context
-                .as_mut()
-                .profiler
-                .mark(stages.layout, || self.started_at.elapsed());
-        }
-        {
-            let desktop = active.context.as_mut();
-            if std::mem::take(&mut desktop.paste_requested)
-                && let Some(clipboard) = &desktop.clipboard
-            {
-                clipboard.request_paste(active.proxy.clone());
-            }
-        }
-        active.tree.paint(
-            &mut active.context,
-            |cx, area, radius| cx.as_mut().graphics.push_clip(area, radius),
-            |cx| cx.as_mut().graphics.pop_clip(),
-        );
-        let desktop = active.context.as_mut();
-        desktop.profiler.mark(stages.paint, || self.started_at.elapsed());
-        let presented = match desktop.graphics.render(&mut desktop.profiler, self.started_at) {
-            Ok(presented) => presented,
-            Err(error) => {
-                desktop.profiler.cancel_frame();
-                return self.fail(event_loop, error);
-            }
-        };
-        if presented {
-            desktop.profiler.finish_frame();
-        } else {
-            desktop.profiler.cancel_frame();
-        }
-        active.render_deferred = !presented;
-        if !presented {
-            active.tree.request_frame();
+        match result {
+            Ok(Flow::Continue) => {}
+            Ok(Flow::Quit) => event_loop.exit(),
+            Err(error) => self.fail(event_loop, error),
         }
     }
 }
@@ -305,167 +157,99 @@ impl<A: Application> Runner<A> {
 impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let Pending {
-            title,
-            width,
-            height,
-            mut context,
+            window,
+            context,
             stages,
             input,
         } = match self.state.take() {
             Some(State::Pending(pending)) => *pending,
-            Some(State::Active(mut active)) => {
-                if let Err(error) = active.context.as_mut().graphics.resume(active.window.clone()) {
-                    return self.fail(event_loop, error);
+            Some(State::Active(mut core)) => {
+                if let Err(error) = core.resume() {
+                    self.fail(event_loop, error);
                 }
-                active.suspended = false;
-                let size = active.window.inner_size();
-                if let Err(error) = active.resize(size) {
-                    return self.fail(event_loop, error);
-                }
-                self.state = Some(State::Active(active));
                 return;
             }
             None => return,
         };
-        let attributes = Window::default_attributes()
-            .with_title(title)
-            .with_inner_size(WindowSize::new(width, height));
-        let window = match event_loop.create_window(attributes) {
+        let window = match event_loop.create_window(window) {
             Ok(window) => Arc::new(window),
             Err(error) => return self.fail(event_loop, error),
         };
-        let size = window.inner_size();
-        {
-            let desktop = context.as_mut();
-            if let Err(error) = desktop.graphics.resume(window.clone()) {
-                return self.fail(event_loop, error);
-            }
-            desktop.graphics.set_scale(window.scale_factor() as f32);
-            desktop.clipboard = Clipboard::new(window.clone());
-            desktop.window = Some(window.clone());
-        }
-        let tree = Tree::default();
-        let proxy = input.inner.clone();
-        let wake = proxy.clone();
-        let executor = LocalExecutor::new(move || {
-            let _ = wake.send_event(Event::TasksReady);
-        });
-        let root = executor.root();
-        let app = A::new(input, root, &mut context);
-        let mut active = Box::new(Active {
-            app,
-            executor,
-            context,
-            stages,
-            tree,
-            proxy,
-            window,
-            ui_scale: 1.0,
-            render_deferred: false,
-            occluded: false,
-            suspended: false,
-        });
-        if let Err(error) = active.resize(size) {
-            return self.fail(event_loop, error);
-        }
-        self.state = Some(State::Active(active));
+        self.window_id = Some(window.id());
+        let core = match Core::new(window, context, stages, input, false) {
+            Ok(core) => core,
+            Err(error) => return self.fail(event_loop, error),
+        };
+        self.state = Some(State::Active(core));
     }
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
-        if let Some(State::Active(active)) = &mut self.state {
-            active.context.as_mut().graphics.suspend();
-            active.suspended = true;
-            active.render_deferred = true;
-            self.cancel_inputs();
+        if let Some(State::Active(core)) = &mut self.state {
+            core.suspend();
         }
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, event: Event<A::Input>) {
-        let Some(State::Active(active)) = &mut self.state else {
+        let Some(State::Active(core)) = &mut self.state else {
             return;
         };
-        let request_frame = match event {
-            Event::Input(input) => {
-                active.app.input(input);
-                true
-            }
-            Event::TasksReady => active.executor.run_ready(&mut active.app),
-            Event::Paste(text) => {
-                active.context.as_mut().pending_paste = Some(text);
-                true
-            }
-        };
-        if request_frame {
-            active.tree.request_frame();
-            active.window.request_redraw();
-        }
+        core.handle_event(event);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
-        let Some(State::Active(active)) = &mut self.state else {
-            return;
-        };
-        if active.window.id() != window_id {
+        if self.window_id != Some(window_id) {
             return;
         }
+        let Some(State::Active(core)) = &mut self.state else {
+            return;
+        };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if let Err(error) = active.resize(size) {
+                if let Err(error) = core.resize(size) {
                     self.fail(event_loop, error);
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                active
-                    .context
-                    .as_mut()
-                    .graphics
-                    .set_scale(scale_factor as f32 * active.ui_scale);
-                if let Err(error) = active.resize(active.window.inner_size()) {
+                if let Err(error) = core.set_scale(scale_factor as f32) {
                     self.fail(event_loop, error);
                 }
             }
-            WindowEvent::Occluded(false) => {
-                active.occluded = false;
-                if let Err(error) = active.resize(active.window.inner_size()) {
+            WindowEvent::Occluded(occluded) => {
+                if let Err(error) = core.set_occluded(occluded) {
                     self.fail(event_loop, error);
                 }
-            }
-            WindowEvent::Occluded(true) => {
-                active.occluded = true;
-                active.render_deferred = true;
-                self.cancel_inputs();
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::ModifiersChanged(state) => {
                 let state = state.state();
-                self.modifiers = Modifiers::new(
+                core.set_modifiers(Modifiers::new(
                     state.shift_key(),
                     state.control_key(),
                     state.alt_key(),
                     state.super_key(),
-                );
+                ));
             }
             WindowEvent::CursorMoved { position, .. } => {
-                active.window.request_redraw();
+                core.request_redraw();
                 self.cursor = Some(position);
-                let position = logical_position(position, active.scale());
-                self.push_input(Input::MouseMove {
+                let position = logical_position(position, core.scale());
+                core.push_input(Input::MouseMove {
                     position,
-                    modifiers: self.modifiers,
+                    modifiers: core.modifiers(),
                 });
             }
             WindowEvent::CursorLeft { .. } => {
-                active.window.request_redraw();
-                self.inputs.push(Input::MouseLeave);
+                core.request_redraw();
+                core.push_input(Input::MouseLeave);
             }
             WindowEvent::Focused(false) => {
-                active.window.request_redraw();
-                self.cancel_inputs();
+                core.request_redraw();
+                core.cancel_inputs();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(position) = self.cursor {
-                    let position = logical_position(position, active.scale());
+                    let position = logical_position(position, core.scale());
                     let button = match button {
                         WinitMouseButton::Left => MouseButton::Primary,
                         WinitMouseButton::Right => MouseButton::Secondary,
@@ -474,28 +258,28 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
                         WinitMouseButton::Forward => MouseButton::Forward,
                         WinitMouseButton::Other(button) => MouseButton::Other(button),
                     };
-                    active.window.request_redraw();
-                    self.push_input(if state == ElementState::Pressed {
+                    core.request_redraw();
+                    core.push_input(if state == ElementState::Pressed {
                         Input::MouseDown {
                             position,
                             button,
-                            modifiers: self.modifiers,
+                            modifiers: core.modifiers(),
                         }
                     } else {
                         Input::MouseUp {
                             position,
                             button,
-                            modifiers: self.modifiers,
+                            modifiers: core.modifiers(),
                             leave: false,
                         }
                     });
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                let scale = active.scale();
+                let scale = core.scale();
                 let position = self.cursor.map_or_else(
                     || {
-                        let size = active.window.inner_size();
+                        let size = core.host_size();
                         LogicalPoint {
                             x: size.width as f32 / scale / 2.0,
                             y: size.height as f32 / scale / 2.0,
@@ -516,17 +300,17 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
                     TouchPhase::Ended => ScrollPhase::Ended,
                     TouchPhase::Cancelled => ScrollPhase::Cancelled,
                 };
-                active.window.request_redraw();
-                self.push_input(Input::Scroll {
+                core.request_redraw();
+                core.push_input(Input::Scroll {
                     position,
                     delta,
-                    modifiers: self.modifiers,
+                    modifiers: core.modifiers(),
                     continuous,
                     phase,
                 });
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                active.window.request_redraw();
+                core.request_redraw();
                 let key = match event.logical_key {
                     WindowKey::Character(character) => character.chars().next().map(Key::Character),
                     WindowKey::Named(NamedKey::Space) => Some(Key::Character(' ')),
@@ -561,44 +345,34 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
                     },
                     _ => None,
                 };
+                let modifiers = core.modifiers();
                 if let Some(key) = key {
-                    if event.state == ElementState::Pressed && self.modifiers.control() {
-                        let scale = match key {
-                            Key::Character('+') | Key::Character('=') => Some(active.ui_scale + 0.25),
-                            Key::Character('-') => Some(active.ui_scale - 0.25),
-                            _ => None,
-                        };
-                        if let Some(scale) = scale {
-                            active.ui_scale = scale.clamp(0.5, 4.0);
-                            let scale = active.scale();
-                            active.context.as_mut().graphics.set_scale(scale);
-                        }
-                    }
-                    self.push_input(Input::Key(KeyInput {
+                    core.handle_scale_shortcut(&key, modifiers, event.state == ElementState::Pressed);
+                    core.push_input(Input::Key(KeyInput {
                         key,
-                        modifiers: self.modifiers,
+                        modifiers,
                         pressed: event.state == ElementState::Pressed,
                         repeat: event.repeat,
                     }));
                 }
                 if event.state == ElementState::Pressed
-                    && !self.modifiers.control()
-                    && (cfg!(target_os = "macos") || !self.modifiers.alt())
-                    && !self.modifiers.super_key()
+                    && !modifiers.control()
+                    && (cfg!(target_os = "macos") || !modifiers.alt())
+                    && !modifiers.super_key()
                     && let Some(text) = event.text
                     && !text.chars().any(char::is_control)
                 {
-                    self.push_text(&text);
+                    core.push_text(&text);
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                active.window.request_redraw();
-                self.push_text(&text);
+                core.request_redraw();
+                core.push_text(&text);
             }
             WindowEvent::Touch(touch) => {
-                let position = logical_position(touch.location, active.scale());
-                active.window.request_redraw();
-                self.push_input(Input::Touch {
+                let position = logical_position(touch.location, core.scale());
+                core.request_redraw();
+                core.push_input(Input::Touch {
                     id: touch.id,
                     position,
                     phase: match touch.phase {
@@ -614,27 +388,16 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(State::Active(active)) = &self.state else {
+        let Some(State::Active(core)) = &mut self.state else {
             return;
         };
-        if active.render_deferred {
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
-        }
-        let now = self.started_at.elapsed();
-        if active.tree.has_pending_redraw()
-            || active
-                .tree
-                .next_timer_deadline()
-                .is_some_and(|deadline| deadline <= now)
-            || !self.inputs.is_empty()
-        {
-            active.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Wait);
-        } else if let Some(deadline) = active.tree.next_timer_deadline() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.started_at + deadline));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        match core.next_wake() {
+            Wake::Idle => event_loop.set_control_flow(ControlFlow::Wait),
+            Wake::Redraw => {
+                core.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Wake::Until(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
         }
     }
 }

@@ -6,9 +6,8 @@ use blit_gui::{
     text::TextSystem,
 };
 use blit_profile::FrameProfiler;
-use winit::window::Window;
 
-use crate::{GraphicsBackend, GraphicsError, clipboard::Clipboard};
+use crate::{GraphicsBackend, GraphicsError, SurfaceHost, clipboard::Clipboard};
 
 pub struct DesktopContext<G> {
     pub profiler: FrameProfiler,
@@ -17,7 +16,9 @@ pub struct DesktopContext<G> {
     pub(crate) clipboard: Option<Clipboard>,
     pub(crate) paste_requested: bool,
     pub(crate) pending_paste: Option<String>,
-    pub(crate) window: Option<Arc<Window>>,
+    pub(crate) host: Option<Arc<dyn SurfaceHost>>,
+    #[cfg(feature = "layer-shell")]
+    pub(crate) layer: Option<crate::layer::LayerControl>,
 }
 
 impl<G: GraphicsBackend> DesktopContext<G> {
@@ -29,17 +30,24 @@ impl<G: GraphicsBackend> DesktopContext<G> {
             clipboard: None,
             paste_requested: false,
             pending_paste: None,
-            window: None,
+            host: None,
+            #[cfg(feature = "layer-shell")]
+            layer: None,
         }
+    }
+
+    /// queues runtime changes to the layer surface, if this context drives one
+    #[cfg(feature = "layer-shell")]
+    pub fn layer(&mut self) -> Option<&mut crate::layer::LayerControl> {
+        self.layer.as_mut()
     }
 
     /// Sets the native window title and returns whether a window was available.
     pub fn set_title(&self, title: &str) -> bool {
-        let Some(window) = &self.window else {
+        let Some(host) = &self.host else {
             return false;
         };
-        window.set_title(title);
-        true
+        host.set_title(title)
     }
 
     pub fn create_image(&mut self, data: ImageData) -> Result<ImageHandle, GraphicsError> {

@@ -26,6 +26,12 @@ desktop + GPU:
 nix develop --command cargo run -p blit-demo --no-default-features --features wgpu --release --example desktop-demo
 ```
 
+desktop + GPU + layer shell
+
+```sh
+nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --example desktop-layer-demo
+```
+
 ## example
 
 each frame, blit:
@@ -116,7 +122,7 @@ cargo add blit-desktop --features cpu
 - `blit-ui`: the core
 - `blit-widget`: layouts, widgets and interactions
 - `blit-tui`: runs blit in a terminal
-- `blit-desktop`: runs blit in a native window (macos + wayland)
+- `blit-desktop`: runs blit in a native window (macos + wayland) or as a wayland layer shell surface (linux, wgpu only)
 
 for custom backends:
 

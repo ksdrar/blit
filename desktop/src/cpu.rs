@@ -10,9 +10,9 @@ use blit_gui::{
 };
 use blit_profile::{FrameProfiler, StageId};
 use softbuffer::{Context, Rect, Surface};
-use winit::{dpi::PhysicalSize, window::Window};
+use winit::dpi::PhysicalSize;
 
-use crate::{GraphicsBackend, GraphicsError};
+use crate::{GraphicsBackend, GraphicsError, SurfaceHost};
 
 pub struct Backend {
     active: Option<Active>,
@@ -72,10 +72,10 @@ impl GraphicsBackend for Backend {
         Ok(self.renderer.create_image(data))
     }
 
-    fn resume(&mut self, window: Arc<Window>) -> Result<(), GraphicsError> {
-        let context = Context::new(window.clone())?;
-        let surface = Surface::new(&context, window.clone())?;
-        self.active = Some(Active { window, surface });
+    fn resume(&mut self, host: Arc<dyn SurfaceHost>) -> Result<(), GraphicsError> {
+        let context = Context::new(host.clone())?;
+        let surface = Surface::new(&context, host.clone())?;
+        self.active = Some(Active { host, surface });
         Ok(())
     }
 
@@ -140,7 +140,7 @@ impl GraphicsBackend for Backend {
                 height: NonZeroU32::new(u32::try_from(rect.height).ok()?)?,
             })
         }));
-        active.window.pre_present_notify();
+        active.host.pre_present_notify();
         buffer.present_with_damage(&self.damage)?;
         profiler.mark(self.stages.present, || started_at.elapsed());
         Ok(true)
@@ -154,8 +154,8 @@ struct Stages {
 }
 
 struct Active {
-    window: Arc<Window>,
-    surface: Surface<Arc<Window>, Arc<Window>>,
+    host: Arc<dyn SurfaceHost>,
+    surface: Surface<Arc<dyn SurfaceHost>, Arc<dyn SurfaceHost>>,
 }
 
 struct DesktopBuffer {

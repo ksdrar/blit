@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use winit::{event_loop::EventLoopProxy, window::Window};
-
-use crate::event_loop::Event;
+use crate::{
+    SurfaceHost,
+    event_loop::{Event, Waker},
+};
 
 #[cfg(target_os = "linux")]
 pub struct Clipboard {
@@ -11,27 +12,24 @@ pub struct Clipboard {
 
 #[cfg(target_os = "linux")]
 struct WaylandClipboard {
-    // dropped before window so the wayland display outlives the clipboard
+    // dropped before the host so the wayland display outlives the clipboard
     clipboard: smithay_clipboard::Clipboard,
-    _window: Arc<Window>,
+    _host: Arc<dyn SurfaceHost>,
 }
 
 #[cfg(target_os = "linux")]
 impl Clipboard {
-    pub fn new(window: Arc<Window>) -> Option<Self> {
+    pub fn new(host: Arc<dyn SurfaceHost>) -> Option<Self> {
         use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
-        let display = match window.display_handle().ok()?.as_raw() {
+        let display = match host.display_handle().ok()?.as_raw() {
             RawDisplayHandle::Wayland(handle) => handle.display.as_ptr(),
             _ => return None,
         };
-        // safety: _window keeps the wayland display alive until after clipboard drops
+        // safety: _host keeps the wayland display alive until after clipboard drops
         let clipboard = unsafe { smithay_clipboard::Clipboard::new(display) };
         Some(Self {
-            inner: Arc::new(std::sync::Mutex::new(WaylandClipboard {
-                clipboard,
-                _window: window,
-            })),
+            inner: Arc::new(std::sync::Mutex::new(WaylandClipboard { clipboard, _host: host })),
         })
     }
 
@@ -41,7 +39,7 @@ impl Clipboard {
         }
     }
 
-    pub fn request_paste<T: Send + 'static>(&self, proxy: EventLoopProxy<Event<T>>) {
+    pub fn request_paste<T: Send + 'static>(&self, waker: Waker<T>) {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             let Ok(inner) = inner.lock() else {
@@ -50,7 +48,7 @@ impl Clipboard {
             if let Ok(text) = inner.clipboard.load()
                 && !text.is_empty()
             {
-                let _ = proxy.send_event(Event::Paste(text));
+                let _ = waker.send(Event::Paste(text));
             }
         });
     }
@@ -61,7 +59,7 @@ pub struct Clipboard;
 
 #[cfg(target_os = "macos")]
 impl Clipboard {
-    pub fn new(_: Arc<Window>) -> Option<Self> {
+    pub fn new(_: Arc<dyn SurfaceHost>) -> Option<Self> {
         Some(Self)
     }
 
@@ -77,7 +75,7 @@ impl Clipboard {
         }
     }
 
-    pub fn request_paste<T: Send + 'static>(&self, proxy: EventLoopProxy<Event<T>>) {
+    pub fn request_paste<T: Send + 'static>(&self, waker: Waker<T>) {
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 
         let text = unsafe {
@@ -87,7 +85,7 @@ impl Clipboard {
         if let Some(text) = text
             && !text.is_empty()
         {
-            let _ = proxy.send_event(Event::Paste(text));
+            let _ = waker.send(Event::Paste(text));
         }
     }
 }

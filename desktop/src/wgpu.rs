@@ -1,17 +1,17 @@
 use std::{io::Error as IoError, sync::Arc, time::Instant};
 
 use blit::{LogicalRect, Paint};
-use blit_wgpu::Renderer;
 use blit_gui::{
     image::{ImageData, ImageHandle},
     style::BorderRadius,
     text::TextSystem,
 };
 use blit_profile::{FrameProfiler, StageId};
+use blit_wgpu::Renderer;
 use wgpu::{CurrentSurfaceTexture, SurfaceConfiguration};
-use winit::{dpi::PhysicalSize, window::Window};
+use winit::dpi::PhysicalSize;
 
-use crate::{GraphicsBackend, GraphicsError};
+use crate::{GraphicsBackend, GraphicsError, SurfaceHost};
 
 #[cfg(target_os = "linux")]
 const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN;
@@ -20,12 +20,21 @@ const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
 
 pub use blit_wgpu::RendererConfig as Config;
 
+/// whether the surface composites with an opaque or premultiplied alpha channel
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlphaPreference {
+    #[default]
+    Opaque,
+    PreMultiplied,
+}
+
 pub struct Backend {
     pending: Option<(Box<dyn TextSystem>, Config)>,
     instance: wgpu::Instance,
     gpu: Option<Gpu>,
     active: Option<Active>,
     stages: Stages,
+    alpha: AlphaPreference,
 }
 
 impl Backend {
@@ -39,7 +48,14 @@ impl Backend {
             gpu: None,
             active: None,
             stages: Stages::default(),
+            alpha: AlphaPreference::default(),
         }
+    }
+
+    /// selects premultiplied alpha if the surface supports it
+    pub fn alpha(mut self, preference: AlphaPreference) -> Self {
+        self.alpha = preference;
+        self
     }
 }
 
@@ -97,11 +113,11 @@ impl GraphicsBackend for Backend {
         Ok(gpu.renderer.create_image(data))
     }
 
-    fn resume(&mut self, window: Arc<Window>) -> Result<(), GraphicsError> {
-        let size = window.inner_size();
+    fn resume(&mut self, host: Arc<dyn SurfaceHost>) -> Result<(), GraphicsError> {
+        let size = host.physical_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
-        let surface = self.instance.create_surface(window.clone())?;
+        let surface = self.instance.create_surface(host.clone())?;
 
         let surface_config = if let Some(gpu) = &self.gpu {
             gpu.surface_config(&surface, width, height)?
@@ -113,7 +129,9 @@ impl GraphicsBackend for Backend {
             let mut surface_config = surface
                 .get_default_config(&adapter, width, height)
                 .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
-            let formats = surface.get_capabilities(&adapter).formats;
+            let capabilities = surface.get_capabilities(&adapter);
+            apply_alpha(&mut surface_config, &capabilities, self.alpha);
+            let formats = capabilities.formats;
             let linear_format = surface_config.format.remove_srgb_suffix();
             if formats.contains(&linear_format) {
                 surface_config.format = linear_format;
@@ -136,13 +154,14 @@ impl GraphicsBackend for Backend {
                 device,
                 queue,
                 format: surface_config.format,
+                alpha: self.alpha,
             });
             surface_config
         };
         self.active = Some(Active {
             surface,
             config: surface_config,
-            window,
+            host,
         });
         Ok(())
     }
@@ -212,7 +231,7 @@ impl GraphicsBackend for Backend {
                 CurrentSurfaceTexture::Success(frame) => break (frame, false),
                 CurrentSurfaceTexture::Suboptimal(frame) => break (frame, true),
                 CurrentSurfaceTexture::Timeout => {
-                    active.window.request_redraw();
+                    active.host.request_redraw();
                     return Ok(false);
                 }
                 CurrentSurfaceTexture::Occluded => {
@@ -221,7 +240,7 @@ impl GraphicsBackend for Backend {
                 status @ (CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost) if !retried => {
                     retried = true;
                     if matches!(status, CurrentSurfaceTexture::Lost) {
-                        let surface = self.instance.create_surface(active.window.clone())?;
+                        let surface = self.instance.create_surface(active.host.clone())?;
                         let config = gpu.surface_config(&surface, active.config.width, active.config.height)?;
                         surface.configure(&gpu.device, &config);
                         active.surface = surface;
@@ -231,7 +250,7 @@ impl GraphicsBackend for Backend {
                     }
                 }
                 CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
-                    active.window.request_redraw();
+                    active.host.request_redraw();
                     return Ok(false);
                 }
                 CurrentSurfaceTexture::Validation => {
@@ -243,7 +262,7 @@ impl GraphicsBackend for Backend {
         profiler.mark(self.stages.present, || started_at.elapsed());
         gpu.renderer.render_profiled(&frame.texture, profiler, self.stages.gpu);
         profiler.mark(self.stages.encode, || started_at.elapsed());
-        active.window.pre_present_notify();
+        active.host.pre_present_notify();
         gpu.queue.present(frame);
         if suboptimal {
             active.surface.configure(&gpu.device, &active.config);
@@ -263,7 +282,7 @@ struct Stages {
 struct Active {
     surface: wgpu::Surface<'static>,
     config: SurfaceConfiguration,
-    window: Arc<Window>,
+    host: Arc<dyn SurfaceHost>,
 }
 
 struct Gpu {
@@ -272,6 +291,7 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
+    alpha: AlphaPreference,
 }
 
 impl Gpu {
@@ -284,10 +304,30 @@ impl Gpu {
         let mut config = surface
             .get_default_config(&self.adapter, width, height)
             .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
-        if !surface.get_capabilities(&self.adapter).formats.contains(&self.format) {
+        let capabilities = surface.get_capabilities(&self.adapter);
+        apply_alpha(&mut config, &capabilities, self.alpha);
+        if !capabilities.formats.contains(&self.format) {
             return Err(IoError::other("GPU surface format changed"));
         }
         config.format = self.format;
         Ok(config)
+    }
+}
+
+fn apply_alpha(
+    config: &mut SurfaceConfiguration,
+    capabilities: &wgpu::SurfaceCapabilities,
+    preference: AlphaPreference,
+) {
+    if preference != AlphaPreference::PreMultiplied {
+        return;
+    }
+    if capabilities
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+    {
+        config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+    } else {
+        eprintln!("warning: surface does not support premultiplied alpha; using the default mode");
     }
 }

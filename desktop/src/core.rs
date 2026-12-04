@@ -1,0 +1,365 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use blit::{
+    FrameInfo, LogicalPoint, Size, Tree,
+    input::{Input, Key, Modifiers},
+};
+use blit_executor::LocalExecutor;
+use blit_profile::StageId;
+use winit::dpi::PhysicalSize;
+
+use crate::{
+    Application, EventLoopProxy, GraphicsBackend, RunError, SurfaceHost,
+    clipboard::Clipboard,
+    event_loop::{Event, Waker},
+};
+
+pub(crate) struct Core<A: Application> {
+    app: A,
+    executor: LocalExecutor<A>,
+    context: A::Context,
+    stages: Stages,
+    tree: Tree<A::Context>,
+    host: Arc<dyn SurfaceHost>,
+    waker: Waker<A::Input>,
+    inputs: Vec<Input<f32>>,
+    modifiers: Modifiers,
+    started_at: Instant,
+    ui_scale: f32,
+    render_deferred: bool,
+    occluded: bool,
+    suspended: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Stages {
+    pub build: StageId,
+    pub layout: StageId,
+    pub paint: StageId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Continue,
+    Quit,
+}
+
+pub(crate) enum Wake {
+    Idle,
+    Redraw,
+    Until(Instant),
+}
+
+impl<A: Application> Core<A> {
+    pub fn new(
+        host: Arc<dyn SurfaceHost>,
+        mut context: A::Context,
+        stages: Stages,
+        input: EventLoopProxy<A::Input>,
+        layer: bool,
+    ) -> Result<Self, RunError> {
+        let size = host.physical_size();
+        {
+            let desktop = context.as_mut();
+            desktop.graphics.resume(host.clone())?;
+            desktop.graphics.set_scale(host.scale_factor() as f32);
+            desktop.clipboard = Clipboard::new(host.clone());
+            desktop.host = Some(host.clone());
+            #[cfg(feature = "layer-shell")]
+            if layer {
+                desktop.layer = Some(crate::layer::LayerControl::default());
+            }
+            #[cfg(not(feature = "layer-shell"))]
+            let _ = layer;
+        }
+        let waker = input.inner.clone();
+        let wake = waker.clone();
+        let executor = LocalExecutor::new(move || {
+            let _ = wake.send(Event::TasksReady);
+        });
+        let root = executor.root();
+        let app = A::new(input, root, &mut context);
+        let mut core = Self {
+            app,
+            executor,
+            context,
+            stages,
+            tree: Tree::default(),
+            host,
+            waker,
+            inputs: Vec::new(),
+            modifiers: Modifiers::NONE,
+            started_at: Instant::now(),
+            ui_scale: 1.0,
+            render_deferred: false,
+            occluded: false,
+            suspended: false,
+        };
+        core.resize(size)?;
+        Ok(core)
+    }
+
+    pub fn resume(&mut self) -> Result<(), RunError> {
+        self.context.as_mut().graphics.resume(self.host.clone())?;
+        self.suspended = false;
+        self.resize(self.host.physical_size())
+    }
+
+    pub fn suspend(&mut self) {
+        self.context.as_mut().graphics.suspend();
+        self.suspended = true;
+        self.render_deferred = true;
+        self.cancel_inputs();
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.host.scale_factor() as f32 * self.ui_scale
+    }
+
+    // used by the wayland input driver to convert surface-local coordinates
+    #[cfg_attr(not(feature = "layer-shell"), allow(dead_code))]
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale
+    }
+
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+    }
+
+    pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), RunError> {
+        self.context.as_mut().graphics.resize(size)?;
+        self.render_deferred = self.occluded || size.width == 0 || size.height == 0;
+        if !self.render_deferred {
+            self.tree.request_frame();
+            self.host.request_redraw();
+        }
+        Ok(())
+    }
+
+    pub fn set_scale(&mut self, scale: f32) -> Result<(), RunError> {
+        self.context.as_mut().graphics.set_scale(scale * self.ui_scale);
+        self.resize(self.host.physical_size())
+    }
+
+    pub fn set_occluded(&mut self, occluded: bool) -> Result<(), RunError> {
+        self.occluded = occluded;
+        if occluded {
+            self.render_deferred = true;
+            self.cancel_inputs();
+            Ok(())
+        } else {
+            self.resize(self.host.physical_size())
+        }
+    }
+
+    pub fn handle_scale_shortcut(&mut self, key: &Key, modifiers: Modifiers, pressed: bool) {
+        if !pressed || !modifiers.control() {
+            return;
+        }
+        let scale = match key {
+            Key::Character('+') | Key::Character('=') => Some(self.ui_scale + 0.25),
+            Key::Character('-') => Some(self.ui_scale - 0.25),
+            _ => None,
+        };
+        if let Some(scale) = scale {
+            self.ui_scale = scale.clamp(0.5, 4.0);
+            let scale = self.scale();
+            self.context.as_mut().graphics.set_scale(scale);
+        }
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(Input::Text(pending)) = self.inputs.last_mut() {
+            pending.push_str(text);
+        } else {
+            self.inputs.push(Input::Text(text.into()));
+        }
+    }
+
+    pub fn push_input(&mut self, input: Input<f32>) {
+        if let Input::MouseMove { position, modifiers } = input
+            && let Some(Input::MouseMove {
+                position: pending,
+                modifiers: pending_modifiers,
+            }) = self.inputs.last_mut()
+        {
+            *pending = position;
+            *pending_modifiers = modifiers;
+        } else if let Input::Scroll {
+            position,
+            delta,
+            modifiers,
+            continuous,
+            phase,
+        } = input
+            && let Some(Input::Scroll {
+                position: pending_position,
+                delta: pending_delta,
+                modifiers: pending_modifiers,
+                continuous: pending_continuous,
+                phase: pending_phase,
+            }) = self.inputs.last_mut()
+            && *pending_modifiers == modifiers
+            && *pending_continuous == continuous
+            && *pending_phase == phase
+        {
+            *pending_position = position;
+            *pending_delta = LogicalPoint::new(pending_delta.x + delta.x, pending_delta.y + delta.y);
+        } else {
+            self.inputs.push(input);
+        }
+    }
+
+    pub fn cancel_inputs(&mut self) {
+        self.modifiers = Modifiers::NONE;
+        self.inputs.push(Input::Cancel);
+    }
+
+    pub fn request_redraw(&self) {
+        self.host.request_redraw();
+    }
+
+    pub fn redraw_requested(&mut self) {
+        self.tree.request_frame();
+        self.host.request_redraw();
+    }
+
+    pub fn host_size(&self) -> PhysicalSize<u32> {
+        self.host.physical_size()
+    }
+
+    #[cfg(feature = "layer-shell")]
+    pub fn layer_control_mut(&mut self) -> Option<&mut crate::layer::LayerControl> {
+        self.context.as_mut().layer.as_mut()
+    }
+
+    pub fn handle_event(&mut self, event: Event<A::Input>) -> bool {
+        let request_frame = match event {
+            Event::Input(input) => {
+                self.app.input(input);
+                true
+            }
+            Event::TasksReady => self.executor.run_ready(&mut self.app),
+            Event::Paste(text) => {
+                self.context.as_mut().pending_paste = Some(text);
+                true
+            }
+        };
+        if request_frame {
+            self.redraw_requested();
+        }
+        request_frame
+    }
+
+    pub fn next_wake(&self) -> Wake {
+        if self.render_deferred {
+            return Wake::Idle;
+        }
+        let now = self.started_at.elapsed();
+        if self.tree.has_pending_redraw()
+            || self.tree.next_timer_deadline().is_some_and(|deadline| deadline <= now)
+            || !self.inputs.is_empty()
+        {
+            Wake::Redraw
+        } else if let Some(deadline) = self.tree.next_timer_deadline() {
+            Wake::Until(self.started_at + deadline)
+        } else {
+            Wake::Idle
+        }
+    }
+
+    pub fn wake_timeout(&self) -> Option<Duration> {
+        match self.next_wake() {
+            Wake::Idle => None,
+            Wake::Redraw => Some(Duration::ZERO),
+            Wake::Until(instant) => instant.checked_duration_since(Instant::now()),
+        }
+    }
+
+    pub fn redraw(&mut self) -> Result<Flow, RunError> {
+        let size = self.host.physical_size();
+        if self.suspended || self.occluded || size.width == 0 || size.height == 0 {
+            self.render_deferred = true;
+            return Ok(Flow::Continue);
+        }
+        let time = self.started_at.elapsed();
+        let timer_due = self.tree.next_timer_deadline().is_some_and(|deadline| time >= deadline);
+        if self.inputs.is_empty()
+            && !self.tree.has_pending_redraw()
+            && !timer_due
+            && self.context.as_mut().pending_paste.is_none()
+        {
+            return Ok(Flow::Continue);
+        }
+        let scale = self.scale();
+        let info = FrameInfo::new(Size::new(size.width as f32 / scale, size.height as f32 / scale));
+        let no_input = self.inputs.is_empty().then_some(Input::None);
+        let stages = self.stages;
+        {
+            let desktop = self.context.as_mut();
+            desktop.profiler.begin_frame(time);
+            desktop.graphics.reset_frame();
+        }
+        for input in self.inputs.drain(..).chain(no_input) {
+            self.tree
+                .build(&mut self.context, info, time, input, |ui: blit::Ui<'_, A::Context>| {
+                    self.app.build(ui)
+                });
+            let desktop = self.context.as_mut();
+            desktop.pending_paste = None;
+            desktop.profiler.mark(stages.build, || self.started_at.elapsed());
+            if desktop.quit {
+                desktop.profiler.cancel_frame();
+                return Ok(Flow::Quit);
+            }
+            self.tree.layout(&mut self.context);
+            self.context
+                .as_mut()
+                .profiler
+                .mark(stages.layout, || self.started_at.elapsed());
+        }
+        {
+            let requested = std::mem::take(&mut self.context.as_mut().paste_requested);
+            if requested && let Some(clipboard) = &self.context.as_mut().clipboard {
+                clipboard.request_paste(self.waker.clone());
+            }
+        }
+        self.tree.paint(
+            &mut self.context,
+            |cx, area, radius| cx.as_mut().graphics.push_clip(area, radius),
+            |cx| cx.as_mut().graphics.pop_clip(),
+        );
+        let presented = {
+            let desktop = self.context.as_mut();
+            desktop.profiler.mark(stages.paint, || self.started_at.elapsed());
+            match desktop.graphics.render(&mut desktop.profiler, self.started_at) {
+                Ok(presented) => presented,
+                Err(error) => {
+                    desktop.profiler.cancel_frame();
+                    return Err(error.into());
+                }
+            }
+        };
+        let desktop = self.context.as_mut();
+        if presented {
+            desktop.profiler.finish_frame();
+        } else {
+            desktop.profiler.cancel_frame();
+        }
+        self.render_deferred = !presented;
+        if !presented {
+            self.tree.request_frame();
+        }
+        Ok(Flow::Continue)
+    }
+}

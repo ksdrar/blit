@@ -8,8 +8,29 @@
 //!
 //! pick a renderer with a feature
 //!
-//! - `cpu` renders on the cpu with [`cpu::Backend`]
-//! - `wgpu` renders with wgpu with [`wgpu::Backend`]
+//! - `cpu` renders on the cpu with `cpu::Backend`
+//! - `wgpu` renders with wgpu with `wgpu::Backend`
+//!
+//! # layer shell
+//!
+//! with the `layer-shell` feature (linux only) blit can run as a wayland layer surface. This
+//! uses the wgpu backend only and needs a compositor supporting `zwlr_layer_shell_v1` (sway,
+//! hyprland, labwc, river, KDE; not GNOME/Mutter). `KeyboardInteractivity::None` receives no
+//! keyboard events; use `OnDemand` for a launcher or `Exclusive` for an overlay.
+//!
+//! ```ignore
+//! blit_desktop::layer::run_layer::<MyApp>(blit_desktop::layer::LayerConfig {
+//!     context: DesktopContext::new(graphics),
+//!     namespace: "my-bar".into(),
+//!     layer: blit_desktop::layer::Layer::Top,
+//!     anchor: blit_desktop::layer::Anchor::TOP | blit_desktop::layer::Anchor::LEFT,
+//!     size: (0, 32),
+//!     exclusive_zone: 32,
+//!     margin: blit_desktop::layer::Margin::default(),
+//!     keyboard: blit_desktop::layer::KeyboardInteractivity::None,
+//!     output: blit_desktop::layer::OutputSelector::Default,
+//! })?;
+//! ```
 //!
 //! # custom context
 //!
@@ -19,8 +40,13 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("blit-desktop currently supports Linux and macOS only");
 
+#[cfg(all(feature = "layer-shell", not(target_os = "linux")))]
+compile_error!("layer-shell requires linux");
+
 pub use blit_executor::{Borrow, Project, TaskCx, TaskId, TaskScope};
+pub use winit;
 pub use winit::event_loop::EventLoopClosed;
+pub use winit::window::WindowAttributes;
 
 pub use self::{
     context::DesktopContext,
@@ -29,11 +55,17 @@ pub use self::{
 
 mod clipboard;
 mod context;
+mod core;
 #[cfg(feature = "cpu")]
 pub mod cpu;
 mod event_loop;
+mod host;
+#[cfg(feature = "layer-shell")]
+pub mod layer;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
+
+pub use host::SurfaceHost;
 
 use std::{error::Error, fmt, sync::Arc, time::Instant};
 
@@ -43,12 +75,11 @@ use blit_gui::{
     style::BorderRadius,
 };
 use blit_profile::FrameProfiler;
-use winit::{dpi::PhysicalSize, event_loop::EventLoopProxy as WinitEventLoopProxy, window::Window};
+use winit::dpi::PhysicalSize;
 
 pub struct Config<C> {
-    pub title: String,
-    pub width: u32,
-    pub height: u32,
+    /// Initial window settings. Use `WindowAttributes::default()` for platform defaults.
+    pub window: WindowAttributes,
     pub context: C,
 }
 
@@ -57,7 +88,7 @@ pub type GraphicsError = Box<dyn Error>;
 pub trait GraphicsBackend: blit_gui::Context + 'static {
     fn create_image(&mut self, data: ImageData) -> Result<ImageHandle, GraphicsError>;
 
-    fn resume(&mut self, window: Arc<Window>) -> Result<(), GraphicsError>;
+    fn resume(&mut self, host: Arc<dyn SurfaceHost>) -> Result<(), GraphicsError>;
 
     fn suspend(&mut self);
 
@@ -83,7 +114,7 @@ pub trait GraphicsBackend: blit_gui::Context + 'static {
 
 /// sends application input to the desktop event loop
 pub struct EventLoopProxy<T: 'static> {
-    inner: WinitEventLoopProxy<event_loop::Event<T>>,
+    inner: event_loop::Waker<T>,
 }
 
 impl<T> Clone for EventLoopProxy<T> {
@@ -97,8 +128,8 @@ impl<T> Clone for EventLoopProxy<T> {
 impl<T> EventLoopProxy<T> {
     pub fn send_event(&self, input: T) -> Result<(), EventLoopClosed<T>> {
         self.inner
-            .send_event(event_loop::Event::Input(input))
-            .map_err(|error| match error.0 {
+            .send(event_loop::Event::Input(input))
+            .map_err(|error| match error {
                 event_loop::Event::Input(input) => EventLoopClosed(input),
                 event_loop::Event::TasksReady | event_loop::Event::Paste(_) => unreachable!(),
             })
@@ -110,11 +141,7 @@ pub trait Application: Sized + 'static {
     type Graphics: GraphicsBackend;
     type Context: blit::Context<Scalar = f32> + AsMut<DesktopContext<Self::Graphics>>;
 
-    fn new(
-        input: EventLoopProxy<Self::Input>,
-        scope: TaskScope<Self>,
-        context: &mut Self::Context,
-    ) -> Self;
+    fn new(input: EventLoopProxy<Self::Input>, scope: TaskScope<Self>, context: &mut Self::Context) -> Self;
 
     /// receives a value sent through the [`EventLoopProxy`]
     fn input(&mut self, input: Self::Input);
@@ -124,10 +151,15 @@ pub trait Application: Sized + 'static {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RunError {
     EventLoop(winit::error::EventLoopError),
     Window(winit::error::OsError),
     Graphics(GraphicsError),
+    /// a wayland connection or protocol error
+    Wayland(String),
+    /// the compositor does not support `zwlr_layer_shell_v1`
+    LayerShellUnavailable,
 }
 
 impl fmt::Display for RunError {
@@ -136,6 +168,8 @@ impl fmt::Display for RunError {
             Self::EventLoop(error) => error.fmt(formatter),
             Self::Window(error) => error.fmt(formatter),
             Self::Graphics(error) => error.fmt(formatter),
+            Self::Wayland(message) => write!(formatter, "wayland error: {message}"),
+            Self::LayerShellUnavailable => write!(formatter, "compositor does not support zwlr_layer_shell_v1"),
         }
     }
 }
