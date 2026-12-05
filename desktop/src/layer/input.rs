@@ -3,16 +3,13 @@ use blit::{
     input::{Input, Key, KeyInput, Modifiers, MouseButton, ScrollPhase, TouchPhase},
 };
 use smithay_client_toolkit::reexports::client::{
-    Connection, QueueHandle,
+    Connection, Proxy, QueueHandle,
     protocol::{wl_keyboard, wl_pointer, wl_surface, wl_touch},
 };
-use smithay_client_toolkit::{
-    seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers as SctkModifiers},
-        pointer::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, PointerEventKind, PointerHandler},
-        touch::TouchHandler,
-    },
-    shell::WaylandSurface,
+use smithay_client_toolkit::seat::{
+    keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers as SctkModifiers},
+    pointer::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, PointerEventKind, PointerHandler},
+    touch::TouchHandler,
 };
 
 use super::{LayerApp, state::Inner};
@@ -61,11 +58,21 @@ fn key(keysym: Keysym) -> Option<Key> {
 }
 
 impl<A: LayerApp> Inner<A> {
-    pub(super) fn key_input(&mut self, event: &KeyEvent, repeat: bool, pressed: bool) {
-        if !self.keyboard_focus {
+    fn focused_slot(&self, keyboard: &wl_keyboard::WlKeyboard) -> Option<usize> {
+        self.keyboard_slots.get(&keyboard.id()).copied().flatten()
+    }
+
+    pub(super) fn key_input(
+        &mut self,
+        keyboard: &wl_keyboard::WlKeyboard,
+        event: &KeyEvent,
+        repeat: bool,
+        pressed: bool,
+    ) {
+        let Some(slot) = self.focused_slot(keyboard) else {
             return;
-        }
-        let Some(core) = &mut self.core else {
+        };
+        let Some(core) = self.windows[slot].as_mut().and_then(|window| window.core.as_mut()) else {
             return;
         };
         let modifiers = core.modifiers();
@@ -92,9 +99,15 @@ impl<A: LayerApp> Inner<A> {
     }
 
     fn move_touch(&mut self, id: i32, position: (f64, f64), phase: TouchPhase) {
-        self.touch_position = Some(position);
-        let ui_scale = self.core.as_ref().map_or(1.0, Core::ui_scale);
-        if let Some(core) = &mut self.core {
+        self.touch_positions.insert(id, position);
+        let Some(slot) = self.touch_slots.get(&id).copied() else {
+            return;
+        };
+        let Some(window) = self.windows[slot].as_mut() else {
+            return;
+        };
+        let ui_scale = window.core.as_ref().map_or(1.0, Core::ui_scale);
+        if let Some(core) = &mut window.core {
             core.push_input(Input::Touch {
                 id: id as u64,
                 position: logical(position, ui_scale),
@@ -110,25 +123,28 @@ impl<A: LayerApp> KeyboardHandler for Inner<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
         _: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
-        self.keyboard_focus = surface == self.layer.wl_surface();
+        let slot = self.surface_slots.get(&surface.id()).copied();
+        self.keyboard_slots.insert(keyboard.id(), slot);
     }
 
     fn leave(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
-        self.keyboard_focus = false;
-        if let Some(core) = &mut self.core {
+        let previous = self.keyboard_slots.insert(keyboard.id(), None).flatten();
+        if let Some(slot) = previous
+            && let Some(core) = self.windows[slot].as_mut().and_then(|window| window.core.as_mut())
+        {
             core.cancel_inputs();
             core.request_redraw();
         }
@@ -138,46 +154,49 @@ impl<A: LayerApp> KeyboardHandler for Inner<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _: u32,
         event: KeyEvent,
     ) {
-        self.key_input(&event, false, true);
+        self.key_input(keyboard, &event, false, true);
     }
 
     fn repeat_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _: u32,
         event: KeyEvent,
     ) {
-        self.key_input(&event, true, true);
+        self.key_input(keyboard, &event, true, true);
     }
 
     fn release_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _: u32,
         event: KeyEvent,
     ) {
-        self.key_input(&event, false, false);
+        self.key_input(keyboard, &event, false, false);
     }
 
     fn update_modifiers(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _: u32,
         modifiers: SctkModifiers,
         _: smithay_client_toolkit::seat::keyboard::RawModifiers,
         _: u32,
     ) {
-        if let Some(core) = &mut self.core {
+        let Some(slot) = self.focused_slot(keyboard) else {
+            return;
+        };
+        if let Some(core) = self.windows[slot].as_mut().and_then(|window| window.core.as_mut()) {
             core.set_modifiers(Modifiers::new(
                 modifiers.shift,
                 modifiers.ctrl,
@@ -197,11 +216,14 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
         events: &[smithay_client_toolkit::seat::pointer::PointerEvent],
     ) {
         let started_axis = !self.axis_active;
-        let ui_scale = self.core.as_ref().map_or(1.0, Core::ui_scale);
         for event in events {
-            if &event.surface != self.layer.wl_surface() {
+            let Some(slot) = self.surface_slots.get(&event.surface.id()).copied() else {
                 continue;
-            }
+            };
+            let Some(window) = self.windows[slot].as_mut() else {
+                continue;
+            };
+            let ui_scale = window.core.as_ref().map_or(1.0, Core::ui_scale);
             let position = logical(event.position, ui_scale);
             self.pointer_position = Some(event.position);
             match &event.kind {
@@ -209,7 +231,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     if let Some(pointer) = &self.pointer {
                         let _ = pointer.set_cursor(conn, smithay_client_toolkit::seat::pointer::CursorIcon::Default);
                     }
-                    if let Some(core) = &mut self.core {
+                    if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseMove {
                             position,
                             modifiers: core.modifiers(),
@@ -217,7 +239,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     }
                 }
                 PointerEventKind::Motion { .. } => {
-                    if let Some(core) = &mut self.core {
+                    if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseMove {
                             position,
                             modifiers: core.modifiers(),
@@ -227,12 +249,12 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_position = None;
                     self.axis_active = false;
-                    if let Some(core) = &mut self.core {
+                    if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseLeave);
                     }
                 }
                 PointerEventKind::Press { button: code, .. } => {
-                    if let Some(core) = &mut self.core {
+                    if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseDown {
                             position,
                             button: button(*code),
@@ -241,7 +263,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     }
                 }
                 PointerEventKind::Release { button: code, .. } => {
-                    if let Some(core) = &mut self.core {
+                    if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseUp {
                             position,
                             button: button(*code),
@@ -277,7 +299,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     } else {
                         ScrollPhase::Moved
                     };
-                    if let Some(core) = &mut self.core {
+                    if let Some(core) = &mut window.core {
                         core.push_input(Input::Scroll {
                             position,
                             delta: LogicalPoint::new(steps(horizontal), steps(vertical)),
@@ -288,7 +310,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     }
                 }
             }
-            if let Some(core) = &mut self.core {
+            if let Some(core) = &mut window.core {
                 core.request_redraw();
             }
         }
@@ -307,15 +329,18 @@ impl<A: LayerApp> TouchHandler for Inner<A> {
         id: i32,
         position: (f64, f64),
     ) {
-        if &surface != self.layer.wl_surface() {
+        let Some(slot) = self.surface_slots.get(&surface.id()).copied() else {
             return;
-        }
+        };
+        self.touch_slots.insert(id, slot);
         self.move_touch(id, position, TouchPhase::Down);
     }
 
     fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, _: u32, id: i32) {
-        let position = self.touch_position.unwrap_or_default();
+        let position = self.touch_positions.get(&id).copied().unwrap_or_default();
         self.move_touch(id, position, TouchPhase::Up);
+        self.touch_slots.remove(&id);
+        self.touch_positions.remove(&id);
     }
 
     fn motion(
@@ -335,9 +360,13 @@ impl<A: LayerApp> TouchHandler for Inner<A> {
     fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
-        if let Some(core) = &mut self.core {
-            core.cancel_inputs();
-            core.request_redraw();
+        for slot in self.touch_slots.values().copied() {
+            if let Some(core) = self.windows[slot].as_mut().and_then(|window| window.core.as_mut()) {
+                core.cancel_inputs();
+                core.request_redraw();
+            }
         }
+        self.touch_slots.clear();
+        self.touch_positions.clear();
     }
 }

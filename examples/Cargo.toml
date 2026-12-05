@@ -38,6 +38,11 @@ path = "desktop_layer.rs"
 required-features = ["layer-shell"]
 
 [[example]]
+name = "desktop-layer-multi-demo"
+path = "desktop_layer_multi.rs"
+required-features = ["layer-shell"]
+
+[[example]]
 name = "tui-demo"
 path = "tui.rs"
 

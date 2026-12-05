@@ -32,6 +32,14 @@ desktop + GPU + layer shell
 nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --example desktop-layer-demo
 ```
 
+layer shell on every connected output:
+
+```sh
+nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --example desktop-layer-multi-demo
+```
+
+use `OutputSelector::Names(vec![...])` with `run_layer_multi` to target specific monitors. `scripts/layer-smoke.sh` runs a headless sway smoke test.
+
 ## example
 
 each frame, blit:

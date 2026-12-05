@@ -16,6 +16,16 @@ pub use control::LayerControl;
 pub(crate) trait LayerApp: Application<Graphics = crate::wgpu::Backend> {}
 impl<A: Application<Graphics = crate::wgpu::Backend>> LayerApp for A {}
 
+/// whether a selector describes a single default or named output
+pub(super) fn single_selector(selector: &OutputSelector) -> bool {
+    matches!(selector, OutputSelector::Default | OutputSelector::Name(_))
+}
+
+/// whether a selector describes multiple outputs
+pub(super) fn multi_selector(selector: &OutputSelector) -> bool {
+    matches!(selector, OutputSelector::Names(_) | OutputSelector::All)
+}
+
 /// a zero dimension requires both opposite anchors, otherwise the compositor rejects the surface
 /// with a protocol error. Fail early with the reason instead of letting that happen.
 pub(super) fn validate_size(size: (u32, u32), anchor: Anchor) {
@@ -100,6 +110,42 @@ pub enum OutputSelector {
     #[default]
     Default,
     Name(String),
+    /// one layer surface on each named output, created as outputs appear
+    Names(Vec<String>),
+    /// one layer surface on every connected output
+    All,
+}
+
+/// information about an output, passed to a multi-window context factory
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerOutput {
+    pub name: Option<String>,
+    pub description: String,
+    pub physical_size: (i32, i32),
+    pub logical_size: Option<(i32, i32)>,
+    pub scale: i32,
+}
+
+impl LayerOutput {
+    pub(super) fn from_info(info: smithay_client_toolkit::output::OutputInfo) -> Self {
+        Self {
+            name: info.name,
+            description: info.description.unwrap_or_default(),
+            physical_size: info.physical_size,
+            logical_size: info.logical_size,
+            scale: info.scale_factor,
+        }
+    }
+
+    pub(super) fn fallback() -> Self {
+        Self {
+            name: None,
+            description: String::new(),
+            physical_size: (0, 0),
+            logical_size: None,
+            scale: 1,
+        }
+    }
 }
 
 /// settings for a layer surface
@@ -117,6 +163,64 @@ pub struct LayerConfig<C> {
     pub output: OutputSelector,
 }
 
+/// settings shared by every window in a layer session
+#[derive(Clone)]
+pub(crate) struct LayerSettings {
+    pub namespace: String,
+    pub layer: Layer,
+    pub anchor: Anchor,
+    pub size: (u32, u32),
+    pub exclusive_zone: i32,
+    pub margin: Margin,
+    pub keyboard: KeyboardInteractivity,
+    pub output: OutputSelector,
+}
+
+impl<C> LayerConfig<C> {
+    fn settings(&self) -> LayerSettings {
+        LayerSettings {
+            namespace: self.namespace.clone(),
+            layer: self.layer,
+            anchor: self.anchor,
+            size: self.size,
+            exclusive_zone: self.exclusive_zone,
+            margin: self.margin,
+            keyboard: self.keyboard,
+            output: self.output.clone(),
+        }
+    }
+}
+
+impl<F> LayerMultiConfig<F> {
+    fn to_settings(&self) -> LayerSettings {
+        LayerSettings {
+            namespace: self.namespace.clone(),
+            layer: self.layer,
+            anchor: self.anchor,
+            size: self.size,
+            exclusive_zone: self.exclusive_zone,
+            margin: self.margin,
+            keyboard: self.keyboard,
+            output: self.output.clone(),
+        }
+    }
+}
+
+/// settings for one or more layer surfaces, with a context created per output
+pub struct LayerMultiConfig<F> {
+    pub namespace: String,
+    pub layer: Layer,
+    pub anchor: Anchor,
+    /// 0 on an axis requires both opposite anchors; see [`LayerConfig::size`]
+    pub size: (u32, u32),
+    pub exclusive_zone: i32,
+    pub margin: Margin,
+    pub keyboard: KeyboardInteractivity,
+    pub output: OutputSelector,
+    /// called once per output, including outputs connected while running
+    pub make_context: F,
+}
+
 /// owns a running layer surface and drives one event loop iteration at a time
 pub struct LayerSession<A: Application<Graphics = crate::wgpu::Backend>> {
     state: state::State<A>,
@@ -125,8 +229,33 @@ pub struct LayerSession<A: Application<Graphics = crate::wgpu::Backend>> {
 impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     /// connects to the compositor and creates the layer surface
     pub fn new(config: LayerConfig<A::Context>) -> Result<Self, RunError> {
+        if !single_selector(&config.output) {
+            return Err(RunError::Wayland(
+                "run_layer needs Default or Name; use run_layer_multi for Names or All".into(),
+            ));
+        }
+        let settings = config.settings();
+        let mut context = Some(config.context);
+        let make_context = Box::new(move |_: &LayerOutput| context.take().expect("one layer surface"));
         Ok(Self {
-            state: state::State::new(config)?,
+            state: state::State::new(settings, make_context, false)?,
+        })
+    }
+
+    /// creates one layer surface per selected output
+    pub fn new_multi<F>(config: LayerMultiConfig<F>) -> Result<Self, RunError>
+    where
+        F: FnMut(&LayerOutput) -> A::Context + 'static,
+    {
+        if !multi_selector(&config.output) {
+            return Err(RunError::Wayland(
+                "run_layer_multi needs Names or All; use run_layer for Default or Name".into(),
+            ));
+        }
+        let settings = config.to_settings();
+        let make_context = Box::new(config.make_context);
+        Ok(Self {
+            state: state::State::new(settings, make_context, true)?,
         })
     }
 
@@ -147,9 +276,30 @@ where
     Ok(())
 }
 
+/// runs one layer surface per selected output until the session ends
+pub fn run_layer_multi<A, F>(config: LayerMultiConfig<F>) -> Result<(), RunError>
+where
+    A: Application<Graphics = crate::wgpu::Backend>,
+    F: FnMut(&LayerOutput) -> A::Context + 'static,
+{
+    let mut session = LayerSession::<A>::new_multi(config)?;
+    while session.pump(None)? {}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Anchor, validate_size};
+    use super::{Anchor, OutputSelector, multi_selector, single_selector, validate_size};
+
+    #[test]
+    fn selectors_route_to_the_right_entry_point() {
+        assert!(single_selector(&OutputSelector::Default));
+        assert!(single_selector(&OutputSelector::Name("HDMI-A-1".into())));
+        assert!(!single_selector(&OutputSelector::All));
+        assert!(multi_selector(&OutputSelector::All));
+        assert!(multi_selector(&OutputSelector::Names(vec!["eDP-1".into()])));
+        assert!(!multi_selector(&OutputSelector::Name("HDMI-A-1".into())));
+    }
 
     #[test]
     fn zero_size_with_opposite_anchors_is_valid() {

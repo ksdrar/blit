@@ -32,6 +32,10 @@
 //! })?;
 //! ```
 //!
+//! `run_layer_multi` creates one layer surface per selected output, with an independent
+//! application and context for each. Use `OutputSelector::All` for every connected monitor or
+//! `OutputSelector::Names` for a subset; outputs connected while running are added automatically.
+//!
 //! # custom context
 //!
 //! wrap [`DesktopContext`] in your own struct, implement [`AsMut<DesktopContext<G>>`](AsMut) and

@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use smithay_client_toolkit::reexports::{
     calloop::{
@@ -9,6 +13,7 @@ use smithay_client_toolkit::reexports::{
     calloop_wayland_source::WaylandSource,
     client::{
         Connection, Dispatch, Proxy, QueueHandle,
+        backend::ObjectId,
         globals::registry_queue_init,
         protocol::{wl_keyboard::WlKeyboard, wl_output, wl_seat, wl_surface, wl_touch::WlTouch},
     },
@@ -44,8 +49,8 @@ use smithay_client_toolkit::{
 use winit::dpi::PhysicalSize;
 
 use super::{
-    Anchor, KeyboardInteractivity, Layer, LayerApp, LayerConfig, OutputSelector, control, host::LayerHost,
-    validate_size,
+    Anchor, KeyboardInteractivity, Layer, LayerApp, LayerOutput, LayerSettings, OutputSelector, control,
+    host::LayerHost, validate_size,
 };
 use crate::{
     EventLoopProxy, GraphicsBackend, RunError, SurfaceHost,
@@ -59,53 +64,79 @@ pub(crate) struct State<A: LayerApp> {
     inner: Inner<A>,
 }
 
-/// state reached from wayland callbacks and calloop sources
-pub(crate) struct Inner<A: LayerApp> {
-    pub conn: Connection,
-    // keeps the channel open until the core exists and owns its own waker
-    #[allow(dead_code)]
-    pub sender: Sender<Event<A::Input>>,
-    pub ping: Ping,
-    pub host: Option<Arc<LayerHost>>,
-    pub exit: bool,
-    pub error: Option<RunError>,
-    pub pending_events: Vec<Event<A::Input>>,
-    pub scale: i32,
-
-    pub(super) loop_handle: LoopHandle<'static, Inner<A>>,
-    pub(super) qh: QueueHandle<Inner<A>>,
-    pub(super) shm: Shm,
-    pub(super) cursor_surface: wl_surface::WlSurface,
+/// one layer surface and its blit application
+pub(super) struct Window<A: LayerApp> {
     pub(super) layer: LayerSurface,
-    pub(super) pointer: Option<ThemedPointer<PointerData>>,
-    pub(super) keyboard: Option<WlKeyboard>,
-    pub(super) touch: Option<WlTouch>,
-    pub(super) keyboard_focus: bool,
-    pub(super) pointer_position: Option<(f64, f64)>,
-    pub(super) touch_position: Option<(f64, f64)>,
-    pub(super) axis_active: bool,
+    pub(super) output: Option<wl_output::WlOutput>,
+    pub(super) host: Option<Arc<LayerHost>>,
+    pub(super) core: Option<Core<A>>,
+    pub(super) stages: Stages,
+    pub(super) context: Option<A::Context>,
+    pub(super) input: EventLoopProxy<A::Input>,
+    pub(super) pending_events: Vec<Event<A::Input>>,
+    pub(super) scale: i32,
     pub(super) viewport: Option<WpViewport>,
-    // keep the scale object alive so the compositor keeps sending preferred-scale events
+    // keeps the scale object alive so the compositor keeps sending preferred-scale events
     #[allow(dead_code)]
     pub(super) fractional_scale_object: Option<WpFractionalScaleV1>,
     pub(super) fractional_scale: Option<f32>,
     pub(super) logical_size: (u32, u32),
+    pub(super) requested_size: (u32, u32),
     pub(super) anchor: Anchor,
+    pub(super) first_configure: bool,
+}
+
+/// state reached from wayland callbacks and calloop sources
+pub(crate) struct Inner<A: LayerApp> {
+    pub conn: Connection,
+    // keeps the channel open until every core owns a waker
+    #[allow(dead_code)]
+    pub sender: Sender<(usize, Event<A::Input>)>,
+    pub ping: Ping,
+    pub exit: bool,
+    pub error: Option<RunError>,
+
+    pub(super) loop_handle: LoopHandle<'static, Inner<A>>,
+    pub(super) qh: QueueHandle<Inner<A>>,
+    pub(super) fractional_manager: Option<WpFractionalScaleManagerV1>,
+    pub(super) viewporter: Option<WpViewporter>,
+    pub(super) compositor: CompositorState,
+    pub(super) layer_shell: LayerShell,
+    pub(super) shm: Shm,
+    pub(super) cursor_surface: wl_surface::WlSurface,
+
+    pub(super) windows: Vec<Option<Window<A>>>,
+    pub(super) surface_slots: HashMap<ObjectId, usize>,
+    pub(super) output_slots: HashMap<ObjectId, usize>,
+    pub(super) keyboard_slots: HashMap<ObjectId, Option<usize>>,
+    pub(super) touch_slots: HashMap<i32, usize>,
+    pub(super) touch_positions: HashMap<i32, (f64, f64)>,
+    pub(super) fractional_slots: HashMap<ObjectId, usize>,
+
+    pub(super) pointer: Option<ThemedPointer<PointerData>>,
+    pub(super) keyboard: Option<WlKeyboard>,
+    pub(super) touch: Option<WlTouch>,
+    pub(super) pointer_position: Option<(f64, f64)>,
+    pub(super) axis_active: bool,
 
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
 
-    pub(super) core: Option<Core<A>>,
-    stages: Stages,
-    context: Option<A::Context>,
-    input: EventLoopProxy<A::Input>,
-    requested_size: (u32, u32),
-    first_configure: bool,
+    settings: LayerSettings,
+    selector: OutputSelector,
+    make_context: Box<dyn FnMut(&LayerOutput) -> A::Context>,
+    multi: bool,
+    saw_window: bool,
 }
 
 impl<A: LayerApp> State<A> {
-    pub fn new(mut config: LayerConfig<A::Context>) -> Result<Self, RunError> {
+    pub fn new(
+        settings: LayerSettings,
+        make_context: Box<dyn FnMut(&LayerOutput) -> A::Context>,
+        multi: bool,
+    ) -> Result<Self, RunError> {
+        validate_size(settings.size, settings.anchor);
         let conn = Connection::connect_to_env().map_err(|error| RunError::Wayland(error.to_string()))?;
         let (globals, event_queue) =
             registry_queue_init(&conn).map_err(|error| RunError::Wayland(error.to_string()))?;
@@ -115,67 +146,13 @@ impl<A: LayerApp> State<A> {
         let shm = Shm::bind(&globals, &qh).map_err(|error| RunError::Wayland(error.to_string()))?;
         let output_state = OutputState::new(&globals, &qh);
         let seat_state = SeatState::new(&globals, &qh);
-        let selected = match &config.output {
-            OutputSelector::Default => None,
-            OutputSelector::Name(name) => output_state.outputs().find(|output| {
-                output_state
-                    .info(output)
-                    .and_then(|info| info.name)
-                    .is_some_and(|found| &found == name)
-            }),
-        };
-
-        let stages = {
-            let desktop = config.context.as_mut();
-            let stages = Stages {
-                build: desktop.profiler.register("build"),
-                layout: desktop.profiler.register("layout"),
-                paint: desktop.profiler.register("paint"),
-            };
-            desktop.graphics.register_profiler(&mut desktop.profiler);
-            stages
-        };
-
-        validate_size(config.size, config.anchor);
-        let size = config.size;
-        let surface = compositor.create_surface(&qh);
-        let layer = layer_shell.create_layer_surface(
-            &qh,
-            surface,
-            match config.layer {
-                Layer::Background => SctkLayer::Background,
-                Layer::Bottom => SctkLayer::Bottom,
-                Layer::Top => SctkLayer::Top,
-                Layer::Overlay => SctkLayer::Overlay,
-            },
-            Some(config.namespace),
-            selected.as_ref(),
-        );
-        layer.set_anchor(SctkAnchor::from_bits_truncate(config.anchor.bits()));
-        layer.set_size(size.0, size.1);
-        layer.set_exclusive_zone(config.exclusive_zone);
-        layer.set_margin(
-            config.margin.top,
-            config.margin.right,
-            config.margin.bottom,
-            config.margin.left,
-        );
-        layer.set_keyboard_interactivity(match config.keyboard {
-            KeyboardInteractivity::None => SctkKeyboard::None,
-            KeyboardInteractivity::OnDemand => SctkKeyboard::OnDemand,
-            KeyboardInteractivity::Exclusive => SctkKeyboard::Exclusive,
-        });
-        // an initial commit with no buffer maps the surface and triggers the first configure
-        layer.commit();
         let cursor_surface = compositor.create_surface(&qh);
-        let fractional_scale_object = globals
+        let fractional_manager = globals
             .bind::<WpFractionalScaleManagerV1, Inner<A>, GlobalData>(&qh, 1..=1, GlobalData)
-            .ok()
-            .map(|manager| manager.get_fractional_scale(layer.wl_surface(), &qh, GlobalData));
-        let viewport = globals
+            .ok();
+        let viewporter = globals
             .bind::<WpViewporter, Inner<A>, GlobalData>(&qh, 1..=1, GlobalData)
-            .ok()
-            .map(|viewporter| viewporter.get_viewport(layer.wl_surface(), &qh, GlobalData));
+            .ok();
 
         let event_loop = EventLoop::try_new().map_err(|error| RunError::Wayland(error.to_string()))?;
         let handle = event_loop.handle();
@@ -185,8 +162,8 @@ impl<A: LayerApp> State<A> {
         let (sender, channel) = channel();
         handle
             .insert_source(channel, |event, _, inner: &mut Inner<A>| {
-                if let ChannelEvent::Msg(event) = event {
-                    inner.handle_event(event);
+                if let ChannelEvent::Msg((slot, event)) = event {
+                    inner.handle_event(slot, event);
                 }
             })
             .map_err(|error| RunError::Wayland(error.to_string()))?;
@@ -195,61 +172,91 @@ impl<A: LayerApp> State<A> {
             .insert_source(ping_source, |_, _, _: &mut Inner<A>| {})
             .map_err(|error| RunError::Wayland(error.to_string()))?;
 
-        Ok(Self {
-            event_loop,
-            inner: Inner {
-                conn,
-                sender: sender.clone(),
-                ping,
-                host: None,
-                exit: false,
-                error: None,
-                pending_events: Vec::new(),
-                scale: 1,
-                loop_handle: handle.clone(),
-                qh,
-                shm,
-                cursor_surface,
-                layer,
-                pointer: None,
-                keyboard: None,
-                touch: None,
-                keyboard_focus: false,
-                pointer_position: None,
-                touch_position: None,
-                axis_active: false,
-                viewport,
-                fractional_scale_object,
-                fractional_scale: None,
-                logical_size: size,
-                anchor: config.anchor,
-                registry_state: RegistryState::new(&globals),
-                seat_state,
-                output_state,
-                core: None,
-                stages,
-                context: Some(config.context),
-                input: EventLoopProxy {
-                    inner: Waker::Layer(sender),
-                },
-                requested_size: size,
-                first_configure: true,
-            },
-        })
+        let selector = settings.output.clone();
+        let mut inner = Inner {
+            conn,
+            sender: sender.clone(),
+            ping,
+            exit: false,
+            error: None,
+            loop_handle: handle.clone(),
+            qh,
+            fractional_manager,
+            viewporter,
+            compositor,
+            layer_shell,
+            shm,
+            cursor_surface,
+            windows: Vec::new(),
+            surface_slots: HashMap::new(),
+            output_slots: HashMap::new(),
+            keyboard_slots: HashMap::new(),
+            touch_slots: HashMap::new(),
+            touch_positions: HashMap::new(),
+            fractional_slots: HashMap::new(),
+            pointer: None,
+            keyboard: None,
+            touch: None,
+            pointer_position: None,
+            axis_active: false,
+            registry_state: RegistryState::new(&globals),
+            seat_state,
+            output_state,
+            settings,
+            selector,
+            make_context,
+            multi,
+            saw_window: false,
+        };
+
+        let outputs: Vec<Option<wl_output::WlOutput>> = if multi {
+            inner.matching_outputs()
+        } else {
+            match inner.selector {
+                OutputSelector::Default => vec![None],
+                OutputSelector::Name(ref name) => inner
+                    .output_state
+                    .outputs()
+                    .find(|output| {
+                        inner.output_state.info(output).and_then(|info| info.name).as_deref() == Some(name.as_str())
+                    })
+                    .map(Some)
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        for output in outputs {
+            inner.create_window(output);
+        }
+
+        Ok(Self { event_loop, inner })
     }
 
     pub fn pump(&mut self, timeout: Option<Duration>) -> Result<bool, RunError> {
         if self.inner.exit {
             return Ok(false);
         }
-        // while a wl_surface.frame callback is in flight there is nothing to do: the callback
-        // wakes the loop, and presenting again before it fires would bypass vsync
-        let can_present = self.inner.host.as_ref().is_some_and(|host| host.can_present());
-        let wake = if can_present {
-            self.inner.core.as_ref().and_then(Core::wake_timeout)
-        } else {
-            None
-        };
+        let mut wake: Option<Duration> = None;
+        for window in self.inner.windows.iter().flatten() {
+            if !window.host.as_ref().is_some_and(|host| host.can_present()) {
+                continue;
+            }
+            match window.core.as_ref().map(Core::next_wake) {
+                Some(Wake::Redraw) => {
+                    wake = Some(Duration::ZERO);
+                    break;
+                }
+                Some(Wake::Until(instant)) => {
+                    let due = instant.checked_duration_since(Instant::now());
+                    wake = Some(match wake {
+                        Some(current) => current.min(due.unwrap_or(Duration::ZERO)),
+                        None => due.unwrap_or(Duration::ZERO),
+                    });
+                }
+                _ => {}
+            }
+        }
         if let Err(error) = self.event_loop.dispatch(wake.or(timeout), &mut self.inner) {
             return Err(RunError::Wayland(error.to_string()));
         }
@@ -258,22 +265,192 @@ impl<A: LayerApp> State<A> {
 }
 
 impl<A: LayerApp> Inner<A> {
-    fn handle_event(&mut self, event: Event<A::Input>) {
-        if let Some(core) = &mut self.core {
-            core.handle_event(event);
-        } else {
-            self.pending_events.push(event);
+    fn matching_outputs(&self) -> Vec<Option<wl_output::WlOutput>> {
+        match &self.selector {
+            OutputSelector::All => self.output_state.outputs().map(Some).collect(),
+            OutputSelector::Names(names) => self
+                .output_state
+                .outputs()
+                .filter(|output| {
+                    self.output_state
+                        .info(output)
+                        .and_then(|info| info.name)
+                        .is_some_and(|name| names.contains(&name))
+                })
+                .map(Some)
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
-    fn handle_configure(&mut self, configure: LayerSurfaceConfigure) -> Result<(), RunError> {
+    fn wants_output(&self, output: &wl_output::WlOutput) -> bool {
+        match &self.selector {
+            OutputSelector::All => true,
+            OutputSelector::Names(names) => self
+                .output_state
+                .info(output)
+                .and_then(|info| info.name)
+                .is_some_and(|name| names.contains(&name)),
+            OutputSelector::Name(name) => {
+                self.output_state.info(output).and_then(|info| info.name).as_deref() == Some(name.as_str())
+            }
+            OutputSelector::Default => false,
+        }
+    }
+
+    fn create_window(&mut self, output: Option<wl_output::WlOutput>) {
+        if !self.multi && self.saw_window {
+            return;
+        }
+        if let Some(output) = &output
+            && self.output_slots.contains_key(&output.id())
+        {
+            return;
+        }
+        let layer_output = output
+            .as_ref()
+            .and_then(|output| self.output_state.info(output))
+            .map(LayerOutput::from_info)
+            .unwrap_or_else(LayerOutput::fallback);
+        let mut context = (self.make_context)(&layer_output);
+        let stages = {
+            let desktop = context.as_mut();
+            let stages = Stages {
+                build: desktop.profiler.register("build"),
+                layout: desktop.profiler.register("layout"),
+                paint: desktop.profiler.register("paint"),
+            };
+            desktop.graphics.register_profiler(&mut desktop.profiler);
+            stages
+        };
+
+        let settings = self.settings.clone();
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            match settings.layer {
+                Layer::Background => SctkLayer::Background,
+                Layer::Bottom => SctkLayer::Bottom,
+                Layer::Top => SctkLayer::Top,
+                Layer::Overlay => SctkLayer::Overlay,
+            },
+            Some(settings.namespace.clone()),
+            output.as_ref(),
+        );
+        layer.set_anchor(SctkAnchor::from_bits_truncate(settings.anchor.bits()));
+        layer.set_size(settings.size.0, settings.size.1);
+        layer.set_exclusive_zone(settings.exclusive_zone);
+        layer.set_margin(
+            settings.margin.top,
+            settings.margin.right,
+            settings.margin.bottom,
+            settings.margin.left,
+        );
+        layer.set_keyboard_interactivity(match settings.keyboard {
+            KeyboardInteractivity::None => SctkKeyboard::None,
+            KeyboardInteractivity::OnDemand => SctkKeyboard::OnDemand,
+            KeyboardInteractivity::Exclusive => SctkKeyboard::Exclusive,
+        });
+        layer.commit();
+
+        let scale = layer_output.scale;
+        let fractional_scale_object = self
+            .fractional_manager
+            .as_ref()
+            .map(|manager| manager.get_fractional_scale(layer.wl_surface(), &self.qh, GlobalData));
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(layer.wl_surface(), &self.qh, GlobalData));
+
+        let slot = self.windows.iter().position(Option::is_none).unwrap_or_else(|| {
+            self.windows.push(None);
+            self.windows.len() - 1
+        });
+        let surface_handle = layer.wl_surface().clone();
+        self.surface_slots.insert(surface_handle.id(), slot);
+        if let Some(output) = &output {
+            self.output_slots.insert(output.id(), slot);
+        }
+        if let Some(scale_object) = &fractional_scale_object {
+            self.fractional_slots.insert(scale_object.id(), slot);
+        }
+        self.saw_window = true;
+        self.windows[slot] = Some(Window {
+            layer,
+            output,
+            host: None,
+            core: None,
+            stages,
+            context: Some(context),
+            input: EventLoopProxy {
+                inner: Waker::Layer {
+                    sender: self.sender.clone(),
+                    window: slot,
+                },
+            },
+            pending_events: Vec::new(),
+            scale,
+            viewport,
+            fractional_scale_object,
+            fractional_scale: None,
+            logical_size: settings.size,
+            requested_size: settings.size,
+            anchor: settings.anchor,
+            first_configure: true,
+        });
+    }
+
+    fn close_window(&mut self, slot: usize) {
+        let Some(window) = self.windows[slot].take() else {
+            return;
+        };
+        // drop the wgpu surface before the wl_surface and connection
+        if let Some(mut core) = window.core {
+            core.suspend();
+        }
+        self.surface_slots.remove(&window.layer.wl_surface().id());
+        if let Some(output) = &window.output {
+            self.output_slots.remove(&output.id());
+        }
+        if let Some(scale_object) = &window.fractional_scale_object {
+            self.fractional_slots.remove(&scale_object.id());
+        }
+        for focused in self.keyboard_slots.values_mut() {
+            if *focused == Some(slot) {
+                *focused = None;
+            }
+        }
+        self.touch_slots.retain(|_, owner| *owner != slot);
+        self.touch_positions.retain(|id, _| self.touch_slots.contains_key(id));
+        if self.saw_window && self.windows.iter().all(Option::is_none) {
+            self.exit = true;
+        }
+    }
+
+    fn handle_event(&mut self, slot: usize, event: Event<A::Input>) {
+        let Some(window) = self.windows[slot].as_mut() else {
+            return;
+        };
+        if let Some(core) = &mut window.core {
+            core.handle_event(event);
+        } else {
+            window.pending_events.push(event);
+        }
+    }
+
+    fn handle_configure(&mut self, slot: usize, configure: LayerSurfaceConfigure) -> Result<(), RunError> {
+        let Some(window) = self.windows[slot].as_mut() else {
+            return Ok(());
+        };
         let width = if configure.new_size.0 == 0 {
-            self.requested_size.0
+            window.requested_size.0
         } else {
             configure.new_size.0
         };
         let height = if configure.new_size.1 == 0 {
-            self.requested_size.1
+            window.requested_size.1
         } else {
             configure.new_size.1
         };
@@ -283,24 +460,28 @@ impl<A: LayerApp> Inner<A> {
         if std::env::var_os("BLIT_LAYER_LOG_SIZE").is_some() {
             eprintln!("configured {width}x{height}");
         }
-        self.logical_size = (width, height);
-        let scale = self.fractional_scale.unwrap_or(self.scale.max(1) as f32);
+        window.logical_size = (width, height);
+        let scale = window.fractional_scale.unwrap_or(window.scale.max(1) as f32);
         let size = PhysicalSize::new(
             (width as f32 * scale).round() as u32,
             (height as f32 * scale).round() as u32,
         );
-        if let Some(viewport) = &self.viewport {
+        if let Some(viewport) = &window.viewport {
             viewport.set_destination(width as i32, height as i32);
         }
-        let surface = self.layer.wl_surface();
+        let surface = window.layer.wl_surface();
         if surface.version() >= 6 {
-            surface.set_buffer_scale(if self.fractional_scale.is_some() { 1 } else { self.scale });
+            surface.set_buffer_scale(if window.fractional_scale.is_some() {
+                1
+            } else {
+                window.scale
+            });
         }
-        if let Some(host) = &self.host {
+        if let Some(host) = &window.host {
             host.set_size(size);
         }
-        if self.first_configure {
-            self.first_configure = false;
+        if window.first_configure {
+            window.first_configure = false;
             let frame_surface = surface.clone();
             let frame_qh = self.qh.clone();
             let request_frame: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -314,38 +495,51 @@ impl<A: LayerApp> Inner<A> {
             ));
             host.set_size(size);
             host.set_scale(scale);
-            self.host = Some(host.clone());
-            let context = self.context.take().expect("layer context");
-            let core = Core::new(host, context, self.stages, self.input.clone(), true)?;
-            self.core = Some(core);
-            for event in self.pending_events.drain(..) {
-                self.core.as_mut().expect("core").handle_event(event);
+            window.host = Some(host.clone());
+            let context = window.context.take().expect("layer context");
+            let core = Core::new(host, context, window.stages, window.input.clone(), true)?;
+            window.core = Some(core);
+            for event in window.pending_events.drain(..) {
+                window.core.as_mut().expect("core").handle_event(event);
             }
-        } else if let Some(core) = &mut self.core {
+        } else if let Some(core) = &mut window.core {
             core.resize(size)?;
         }
         Ok(())
     }
 
-    fn update_scale(&mut self) -> Result<(), RunError> {
-        let scale = self.fractional_scale.unwrap_or(self.scale.max(1) as f32);
-        let (width, height) = self.logical_size;
+    fn update_scale(&mut self, slot: usize) -> Result<(), RunError> {
+        let Some(window) = self.windows[slot].as_mut() else {
+            return Ok(());
+        };
+        let scale = window.fractional_scale.unwrap_or(window.scale.max(1) as f32);
+        let (width, height) = window.logical_size;
+        // a preferred-scale event can arrive before the first configure, while the requested
+        // size is still (0, 0). wp_viewport.set_destination rejects zero dimensions, so wait
+        // for a real size; configure will apply the stored fractional scale itself.
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
         let size = PhysicalSize::new(
             (width as f32 * scale).round() as u32,
             (height as f32 * scale).round() as u32,
         );
-        if let Some(viewport) = &self.viewport {
+        if let Some(viewport) = &window.viewport {
             viewport.set_destination(width as i32, height as i32);
         }
-        let surface = self.layer.wl_surface();
+        let surface = window.layer.wl_surface();
         if surface.version() >= 6 {
-            surface.set_buffer_scale(if self.fractional_scale.is_some() { 1 } else { self.scale });
+            surface.set_buffer_scale(if window.fractional_scale.is_some() {
+                1
+            } else {
+                window.scale
+            });
         }
-        if let Some(host) = &self.host {
+        if let Some(host) = &window.host {
             host.set_scale(scale);
             host.set_size(size);
         }
-        if let Some(core) = &mut self.core {
+        if let Some(core) = &mut window.core {
             core.set_scale(scale)?;
         }
         Ok(())
@@ -355,31 +549,35 @@ impl<A: LayerApp> Inner<A> {
         if let Some(error) = self.error.take() {
             return Err(error);
         }
-        let control = self.core.as_mut().and_then(Core::layer_control_mut);
-        control::drain(control, &self.layer, &mut self.anchor);
-        let can_present = self.host.as_ref().is_some_and(|host| host.can_present());
-        // keep the redraw flag set while a frame callback is pending so input received during
-        // that interval is not lost
-        let redraw = can_present && self.host.as_ref().is_some_and(|host| host.take_redraw());
-        if can_present
-            && (redraw
-                || self
-                    .core
-                    .as_ref()
-                    .is_some_and(|core| matches!(core.next_wake(), Wake::Redraw)))
-        {
-            if let Some(core) = &mut self.core {
-                match core.redraw() {
-                    Ok(Flow::Quit) => self.exit = true,
-                    Err(error) => return Err(error),
-                    Ok(Flow::Continue) => {}
+        for slot in 0..self.windows.len() {
+            let Some(window) = self.windows[slot].as_mut() else {
+                continue;
+            };
+            let control = window.core.as_mut().and_then(Core::layer_control_mut);
+            control::drain(control, &window.layer, &mut window.anchor);
+            let can_present = window.host.as_ref().is_some_and(|host| host.can_present());
+            let redraw = can_present && window.host.as_ref().is_some_and(|host| host.take_redraw());
+            if can_present
+                && (redraw
+                    || window
+                        .core
+                        .as_ref()
+                        .is_some_and(|core| matches!(core.next_wake(), Wake::Redraw)))
+            {
+                if let Some(core) = &mut window.core {
+                    match core.redraw() {
+                        Ok(Flow::Quit) => self.exit = true,
+                        Err(error) => return Err(error),
+                        Ok(Flow::Continue) => {}
+                    }
                 }
             }
         }
         if self.exit {
-            // drop the wgpu surface before the wl_surface and connection
-            if let Some(core) = &mut self.core {
-                core.suspend();
+            for window in self.windows.iter_mut().flatten() {
+                if let Some(core) = &mut window.core {
+                    core.suspend();
+                }
             }
         }
         Ok(!self.exit)
@@ -391,11 +589,16 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         factor: i32,
     ) {
-        self.scale = factor;
-        if let Err(error) = self.update_scale() {
+        let Some(slot) = self.surface_slots.get(&surface.id()).copied() else {
+            return;
+        };
+        if let Some(window) = self.windows[slot].as_mut() {
+            window.scale = factor;
+        }
+        if let Err(error) = self.update_scale(slot) {
             self.error = Some(error);
         }
     }
@@ -410,12 +613,12 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
     }
 
     fn frame(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, _: u32) {
-        if self.host.as_ref().is_some_and(|host| host.surface() == surface) {
-            if let Some(host) = &self.host {
-                host.frame_done();
-                // a redraw may have been requested while the callback was in flight
-                host.request_redraw();
-            }
+        let Some(slot) = self.surface_slots.get(&surface.id()).copied() else {
+            return;
+        };
+        if let Some(host) = self.windows[slot].as_ref().and_then(|window| window.host.as_ref()) {
+            host.frame_done();
+            host.request_redraw();
         }
     }
 
@@ -443,27 +646,44 @@ impl<A: LayerApp> OutputHandler for Inner<A> {
         &mut self.output_state
     }
 
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if self.wants_output(&output) {
+            self.create_window(Some(output));
+        }
+    }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if self.wants_output(&output) {
+            self.create_window(Some(output));
+        }
+    }
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        if let Some(slot) = self.output_slots.get(&output.id()).copied() {
+            self.close_window(slot);
+        }
+    }
 }
 
 impl<A: LayerApp> LayerShellHandler for Inner<A> {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if let Some(slot) = self.surface_slots.get(&layer.wl_surface().id()).copied() {
+            self.close_window(slot);
+        }
     }
 
     fn configure(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        if let Err(error) = self.handle_configure(configure) {
+        let Some(slot) = self.surface_slots.get(&layer.wl_surface().id()).copied() else {
+            return;
+        };
+        if let Err(error) = self.handle_configure(slot, configure) {
             self.error = Some(error);
         }
     }
@@ -488,13 +708,14 @@ impl<A: LayerApp> SeatHandler for Inner<A> {
         match capability {
             Capability::Keyboard if self.keyboard.is_none() => {
                 let handle = self.loop_handle.clone();
-                let callback = Box::new(|inner: &mut Self, _: &WlKeyboard, event: KeyEvent| {
-                    inner.key_input(&event, true, true);
+                let callback = Box::new(|inner: &mut Self, keyboard: &WlKeyboard, event: KeyEvent| {
+                    inner.key_input(keyboard, &event, true, true);
                 });
                 if let Ok(keyboard) = self
                     .seat_state
                     .get_keyboard_with_repeat(qh, &seat, None, handle, callback)
                 {
+                    self.keyboard_slots.insert(keyboard.id(), None);
                     self.keyboard = Some(keyboard);
                 }
             }
@@ -528,14 +749,18 @@ impl<A: LayerApp> SeatHandler for Inner<A> {
     ) {
         match capability {
             Capability::Keyboard => {
-                self.keyboard = None;
-                self.keyboard_focus = false;
+                if let Some(keyboard) = self.keyboard.take() {
+                    self.keyboard_slots.remove(&keyboard.id());
+                }
             }
             Capability::Pointer => {
                 self.pointer = None;
                 self.pointer_position = None;
             }
-            Capability::Touch => self.touch = None,
+            Capability::Touch => {
+                self.touch = None;
+                self.touch_slots.clear();
+            }
             _ => {}
         }
     }
@@ -554,17 +779,23 @@ impl<A: LayerApp> ProvidesRegistryState for Inner<A> {
 impl<A: LayerApp> Dispatch<WpFractionalScaleV1, GlobalData, Inner<A>> for Inner<A> {
     fn event(
         state: &mut Inner<A>,
-        _: &WpFractionalScaleV1,
+        scale_object: &WpFractionalScaleV1,
         event: FractionalScaleEvent,
         _: &GlobalData,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let FractionalScaleEvent::PreferredScale { scale } = event {
-            state.fractional_scale = Some(scale as f32 / 120.0);
-            if let Err(error) = state.update_scale() {
-                state.error = Some(error);
-            }
+        let FractionalScaleEvent::PreferredScale { scale } = event else {
+            return;
+        };
+        let Some(slot) = state.fractional_slots.get(&scale_object.id()).copied() else {
+            return;
+        };
+        if let Some(window) = state.windows[slot].as_mut() {
+            window.fractional_scale = Some(scale as f32 / 120.0);
+        }
+        if let Err(error) = state.update_scale(slot) {
+            state.error = Some(error);
         }
     }
 }

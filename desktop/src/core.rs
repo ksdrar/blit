@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use blit::{
     FrameInfo, LogicalPoint, Size, Tree,
@@ -275,14 +272,6 @@ impl<A: Application> Core<A> {
             Wake::Until(self.started_at + deadline)
         } else {
             Wake::Idle
-        }
-    }
-
-    pub fn wake_timeout(&self) -> Option<Duration> {
-        match self.next_wake() {
-            Wake::Idle => None,
-            Wake::Redraw => Some(Duration::ZERO),
-            Wake::Until(instant) => instant.checked_duration_since(Instant::now()),
         }
     }
 
