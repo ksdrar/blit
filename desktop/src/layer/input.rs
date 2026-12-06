@@ -239,6 +239,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
             self.pointer_position = Some(event.position);
             match &event.kind {
                 PointerEventKind::Enter { .. } => {
+                    self.pointer_slot = Some(slot);
                     if let Some(pointer) = &self.pointer {
                         let _ = pointer.set_cursor(conn, smithay_client_toolkit::seat::pointer::CursorIcon::Default);
                     }
@@ -259,6 +260,9 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                 }
                 PointerEventKind::Leave { .. } => {
                     self.pointer_position = None;
+                    if self.pointer_slot == Some(slot) {
+                        self.pointer_slot = None;
+                    }
                     window.axis_active = false;
                     if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseLeave);

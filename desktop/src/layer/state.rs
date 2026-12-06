@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use blit::input::Input;
 use smithay_client_toolkit::reexports::{
     calloop::{
         EventLoop, LoopHandle,
@@ -129,6 +130,7 @@ pub(crate) struct Inner<A: LayerApp> {
     pub(super) keyboard: Option<WlKeyboard>,
     pub(super) touch: Option<WlTouch>,
     pub(super) pointer_position: Option<(f64, f64)>,
+    pub(super) pointer_slot: Option<usize>,
 
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -252,6 +254,7 @@ impl<A: LayerApp> State<A> {
             keyboard: None,
             touch: None,
             pointer_position: None,
+            pointer_slot: None,
             registry_state: RegistryState::new(&globals),
             seat_state,
             output_state,
@@ -550,6 +553,9 @@ impl<A: LayerApp> Inner<A> {
         }
         self.touch_slots.retain(|_, owner| *owner != slot);
         self.touch_positions.retain(|id, _| self.touch_slots.contains_key(id));
+        if self.pointer_slot == Some(slot) {
+            self.pointer_slot = None;
+        }
         // named and multi selectors stay alive without a window so a reconnected output can
         // create one again; the default selector exits when the compositor closes its surface
         if matches!(self.selector, OutputSelector::Default) && self.windows.iter().all(Option::is_none) {
@@ -557,6 +563,49 @@ impl<A: LayerApp> Inner<A> {
         }
         if trace {
             eprintln!("[layer-trace] close_window slot={slot} done, layer/host dropped");
+        }
+    }
+
+    fn window_core_mut(&mut self, slot: usize) -> Option<&mut Core<A>> {
+        self.windows.get_mut(slot)?.as_mut()?.core.as_mut()
+    }
+
+    fn release_keyboard(&mut self) {
+        let Some(keyboard) = self.keyboard.take() else {
+            return;
+        };
+        if let Some(slot) = self.keyboard_slots.remove(&keyboard.id()).flatten()
+            && let Some(core) = self.window_core_mut(slot)
+        {
+            core.cancel_inputs();
+            core.request_redraw();
+        }
+    }
+
+    fn release_touch(&mut self) {
+        self.touch = None;
+        let mut slots: Vec<usize> = self.touch_slots.values().copied().collect();
+        slots.sort_unstable();
+        // one Cancel per window, not one per finger
+        slots.dedup();
+        for slot in slots {
+            if let Some(core) = self.window_core_mut(slot) {
+                core.cancel_inputs();
+                core.request_redraw();
+            }
+        }
+        self.touch_slots.clear();
+        self.touch_positions.clear();
+    }
+
+    fn release_pointer(&mut self) {
+        self.pointer = None;
+        self.pointer_position = None;
+        if let Some(slot) = self.pointer_slot.take()
+            && let Some(core) = self.window_core_mut(slot)
+        {
+            core.push_input(Input::MouseLeave);
+            core.request_redraw();
         }
     }
 
@@ -899,24 +948,18 @@ impl<A: LayerApp> SeatHandler for Inner<A> {
         capability: Capability,
     ) {
         match capability {
-            Capability::Keyboard => {
-                if let Some(keyboard) = self.keyboard.take() {
-                    self.keyboard_slots.remove(&keyboard.id());
-                }
-            }
-            Capability::Pointer => {
-                self.pointer = None;
-                self.pointer_position = None;
-            }
-            Capability::Touch => {
-                self.touch = None;
-                self.touch_slots.clear();
-            }
+            Capability::Keyboard => self.release_keyboard(),
+            Capability::Pointer => self.release_pointer(),
+            Capability::Touch => self.release_touch(),
             _ => {}
         }
     }
 
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {
+        self.release_keyboard();
+        self.release_pointer();
+        self.release_touch();
+    }
 }
 
 impl<A: LayerApp> ProvidesRegistryState for Inner<A> {
