@@ -49,7 +49,7 @@ use smithay_client_toolkit::{
 use winit::dpi::PhysicalSize;
 
 use super::{
-    Anchor, KeyboardInteractivity, Layer, LayerApp, LayerOutput, LayerSettings, OutputSelector, control,
+    Anchor, KeyboardInteractivity, Layer, LayerApp, LayerOutput, LayerSettings, LayerWindow, OutputSelector, control,
     host::LayerHost, validate_size,
 };
 use crate::{
@@ -68,6 +68,7 @@ pub(crate) struct State<A: LayerApp> {
 pub(super) struct Window<A: LayerApp> {
     pub(super) layer: LayerSurface,
     pub(super) output: Option<wl_output::WlOutput>,
+    pub(super) output_name: Option<String>,
     pub(super) host: Option<Arc<LayerHost>>,
     pub(super) core: Option<Core<A>>,
     pub(super) stages: Stages,
@@ -106,6 +107,8 @@ pub(crate) struct Inner<A: LayerApp> {
     pub(super) cursor_surface: wl_surface::WlSurface,
 
     pub(super) windows: Vec<Option<Window<A>>>,
+    // one Vulkan device shared by every layer surface in this session
+    shared_gpu: Option<crate::wgpu::SharedHandle>,
     pub(super) surface_slots: HashMap<ObjectId, usize>,
     pub(super) output_slots: HashMap<ObjectId, usize>,
     pub(super) keyboard_slots: HashMap<ObjectId, Option<usize>>,
@@ -125,7 +128,7 @@ pub(crate) struct Inner<A: LayerApp> {
 
     settings: LayerSettings,
     selector: OutputSelector,
-    make_context: Box<dyn FnMut(&LayerOutput) -> A::Context>,
+    make_context: Box<dyn FnMut(&LayerOutput) -> LayerWindow<A::Context>>,
     multi: bool,
     saw_window: bool,
 }
@@ -133,10 +136,9 @@ pub(crate) struct Inner<A: LayerApp> {
 impl<A: LayerApp> State<A> {
     pub fn new(
         settings: LayerSettings,
-        make_context: Box<dyn FnMut(&LayerOutput) -> A::Context>,
+        make_context: Box<dyn FnMut(&LayerOutput) -> LayerWindow<A::Context>>,
         multi: bool,
     ) -> Result<Self, RunError> {
-        validate_size(settings.size, settings.anchor);
         let conn = Connection::connect_to_env().map_err(|error| RunError::Wayland(error.to_string()))?;
         let (globals, event_queue) =
             registry_queue_init(&conn).map_err(|error| RunError::Wayland(error.to_string()))?;
@@ -188,6 +190,7 @@ impl<A: LayerApp> State<A> {
             shm,
             cursor_surface,
             windows: Vec::new(),
+            shared_gpu: None,
             surface_slots: HashMap::new(),
             output_slots: HashMap::new(),
             keyboard_slots: HashMap::new(),
@@ -209,25 +212,10 @@ impl<A: LayerApp> State<A> {
             saw_window: false,
         };
 
-        let outputs: Vec<Option<wl_output::WlOutput>> = if multi {
-            inner.matching_outputs()
-        } else {
-            match inner.selector {
-                OutputSelector::Default => vec![None],
-                OutputSelector::Name(ref name) => inner
-                    .output_state
-                    .outputs()
-                    .find(|output| {
-                        inner.output_state.info(output).and_then(|info| info.name).as_deref() == Some(name.as_str())
-                    })
-                    .map(Some)
-                    .into_iter()
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-        for output in outputs {
-            inner.create_window(output);
+        // named outputs are created from OutputHandler::new_output, which sctk fires after
+        // wl_output.done when OutputState::info is actually available
+        if !multi && matches!(inner.selector, OutputSelector::Default) {
+            inner.create_window(None);
         }
 
         Ok(Self { event_loop, inner })
@@ -265,24 +253,6 @@ impl<A: LayerApp> State<A> {
 }
 
 impl<A: LayerApp> Inner<A> {
-    fn matching_outputs(&self) -> Vec<Option<wl_output::WlOutput>> {
-        match &self.selector {
-            OutputSelector::All => self.output_state.outputs().map(Some).collect(),
-            OutputSelector::Names(names) => self
-                .output_state
-                .outputs()
-                .filter(|output| {
-                    self.output_state
-                        .info(output)
-                        .and_then(|info| info.name)
-                        .is_some_and(|name| names.contains(&name))
-                })
-                .map(Some)
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
     fn wants_output(&self, output: &wl_output::WlOutput) -> bool {
         match &self.selector {
             OutputSelector::All => true,
@@ -312,7 +282,16 @@ impl<A: LayerApp> Inner<A> {
             .and_then(|output| self.output_state.info(output))
             .map(LayerOutput::from_info)
             .unwrap_or_else(LayerOutput::fallback);
-        let mut context = (self.make_context)(&layer_output);
+        if cfg!(layer_trace) {
+            eprintln!("[layer-trace] create_window output={:?}", layer_output.name);
+        }
+        let LayerWindow {
+            mut context,
+            size: size_override,
+        } = (self.make_context)(&layer_output);
+        let settings = self.settings.clone();
+        let size = size_override.unwrap_or(settings.size);
+        validate_size(size, settings.anchor, layer_output.name.as_deref());
         let stages = {
             let desktop = context.as_mut();
             let stages = Stages {
@@ -324,7 +303,6 @@ impl<A: LayerApp> Inner<A> {
             stages
         };
 
-        let settings = self.settings.clone();
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
@@ -339,7 +317,7 @@ impl<A: LayerApp> Inner<A> {
             output.as_ref(),
         );
         layer.set_anchor(SctkAnchor::from_bits_truncate(settings.anchor.bits()));
-        layer.set_size(settings.size.0, settings.size.1);
+        layer.set_size(size.0, size.1);
         layer.set_exclusive_zone(settings.exclusive_zone);
         layer.set_margin(
             settings.margin.top,
@@ -380,6 +358,7 @@ impl<A: LayerApp> Inner<A> {
         self.windows[slot] = Some(Window {
             layer,
             output,
+            output_name: layer_output.name.clone(),
             host: None,
             core: None,
             stages,
@@ -395,20 +374,42 @@ impl<A: LayerApp> Inner<A> {
             viewport,
             fractional_scale_object,
             fractional_scale: None,
-            logical_size: settings.size,
-            requested_size: settings.size,
+            logical_size: size,
+            requested_size: size,
             anchor: settings.anchor,
             first_configure: true,
         });
     }
 
     fn close_window(&mut self, slot: usize) {
+        let trace = cfg!(layer_trace);
+        if trace {
+            eprintln!("[layer-trace] close_window slot={slot} entering");
+        }
         let Some(window) = self.windows[slot].take() else {
+            if trace {
+                eprintln!("[layer-trace] close_window slot={slot} already closed");
+            }
             return;
         };
-        // drop the wgpu surface before the wl_surface and connection
+        if trace {
+            eprintln!(
+                "[layer-trace] close_window slot={slot} core={} host={} layer={}",
+                window.core.is_some(),
+                window.host.is_some(),
+                window.layer.wl_surface().id()
+            );
+        }
+        // release this window's surface and renderer; the shared GPU stays alive for other windows
         if let Some(mut core) = window.core {
-            core.suspend();
+            let core_ptr = &core as *const _;
+            core.shutdown();
+            if trace {
+                eprintln!("[layer-trace] close_window slot={slot} dropping core/context {core_ptr:p}");
+            }
+        }
+        if trace {
+            eprintln!("[layer-trace] close_window slot={slot} core dropped");
         }
         self.surface_slots.remove(&window.layer.wl_surface().id());
         if let Some(output) = &window.output {
@@ -426,6 +427,9 @@ impl<A: LayerApp> Inner<A> {
         self.touch_positions.retain(|id, _| self.touch_slots.contains_key(id));
         if self.saw_window && self.windows.iter().all(Option::is_none) {
             self.exit = true;
+        }
+        if trace {
+            eprintln!("[layer-trace] close_window slot={slot} done, layer/host dropped");
         }
     }
 
@@ -496,8 +500,15 @@ impl<A: LayerApp> Inner<A> {
             host.set_size(size);
             host.set_scale(scale);
             window.host = Some(host.clone());
-            let context = window.context.take().expect("layer context");
-            let core = Core::new(host, context, window.stages, window.input.clone(), true)?;
+            let mut context = window.context.take().expect("layer context");
+            if let Some(handle) = self.shared_gpu.clone() {
+                context.as_mut().graphics.set_shared(handle);
+            }
+            let mut core = Core::new(host, context, window.stages, window.input.clone(), true)?;
+            core.set_layer_identity(slot, window.output_name.clone());
+            if self.shared_gpu.is_none() {
+                self.shared_gpu = core.share_handle();
+            }
             window.core = Some(core);
             for event in window.pending_events.drain(..) {
                 window.core.as_mut().expect("core").handle_event(event);
@@ -579,6 +590,10 @@ impl<A: LayerApp> Inner<A> {
                     core.suspend();
                 }
             }
+            if cfg!(layer_trace) {
+                eprintln!("[layer-trace] session exit: dropping shared GPU");
+            }
+            self.shared_gpu = None;
         }
         Ok(!self.exit)
     }
@@ -659,7 +674,11 @@ impl<A: LayerApp> OutputHandler for Inner<A> {
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
-        if let Some(slot) = self.output_slots.get(&output.id()).copied() {
+        let slot = self.output_slots.get(&output.id()).copied();
+        if cfg!(layer_trace) {
+            eprintln!("[layer-trace] output_destroyed {:?} slot={slot:?}", output.id());
+        }
+        if let Some(slot) = slot {
             self.close_window(slot);
         }
     }
@@ -667,7 +686,11 @@ impl<A: LayerApp> OutputHandler for Inner<A> {
 
 impl<A: LayerApp> LayerShellHandler for Inner<A> {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        if let Some(slot) = self.surface_slots.get(&layer.wl_surface().id()).copied() {
+        let slot = self.surface_slots.get(&layer.wl_surface().id()).copied();
+        if cfg!(layer_trace) {
+            eprintln!("[layer-trace] layer closed {:?} slot={slot:?}", layer.wl_surface().id());
+        }
+        if let Some(slot) = slot {
             self.close_window(slot);
         }
     }

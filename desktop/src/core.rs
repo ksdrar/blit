@@ -17,10 +17,11 @@ use crate::{
 pub(crate) struct Core<A: Application> {
     app: A,
     executor: LocalExecutor<A>,
+    // drop the host before the context so GPU resources outlive the Wayland surface host
+    host: Arc<dyn SurfaceHost>,
     context: A::Context,
     stages: Stages,
     tree: Tree<A::Context>,
-    host: Arc<dyn SurfaceHost>,
     waker: Waker<A::Input>,
     inputs: Vec<Input<f32>>,
     modifiers: Modifiers,
@@ -29,6 +30,10 @@ pub(crate) struct Core<A: Application> {
     render_deferred: bool,
     occluded: bool,
     suspended: bool,
+    #[cfg(feature = "layer-shell")]
+    layer_slot: Option<usize>,
+    #[cfg(feature = "layer-shell")]
+    layer_output: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,10 +87,10 @@ impl<A: Application> Core<A> {
         let mut core = Self {
             app,
             executor,
+            host,
             context,
             stages,
             tree: Tree::default(),
-            host,
             waker,
             inputs: Vec::new(),
             modifiers: Modifiers::NONE,
@@ -94,9 +99,25 @@ impl<A: Application> Core<A> {
             render_deferred: false,
             occluded: false,
             suspended: false,
+            #[cfg(feature = "layer-shell")]
+            layer_slot: None,
+            #[cfg(feature = "layer-shell")]
+            layer_output: None,
         };
         core.resize(size)?;
         Ok(core)
+    }
+
+    #[cfg(feature = "layer-shell")]
+    pub fn set_layer_identity(&mut self, slot: usize, output: Option<String>) {
+        self.layer_slot = Some(slot);
+        self.layer_output = output.clone();
+        self.context.as_mut().graphics.set_layer_identity(slot, output);
+    }
+
+    #[cfg(feature = "layer-shell")]
+    pub fn share_handle(&mut self) -> Option<crate::wgpu::SharedHandle> {
+        self.context.as_mut().graphics.share_handle()
     }
 
     pub fn resume(&mut self) -> Result<(), RunError> {
@@ -106,7 +127,21 @@ impl<A: Application> Core<A> {
     }
 
     pub fn suspend(&mut self) {
+        #[cfg(feature = "layer-shell")]
+        if cfg!(layer_trace) {
+            eprintln!(
+                "[layer-trace] Core {:p} suspend slot={:?} output={:?}",
+                self as *const _, self.layer_slot, self.layer_output
+            );
+        }
         self.context.as_mut().graphics.suspend();
+        self.suspended = true;
+        self.render_deferred = true;
+        self.cancel_inputs();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.context.as_mut().graphics.shutdown();
         self.suspended = true;
         self.render_deferred = true;
         self.cancel_inputs();
@@ -276,6 +311,13 @@ impl<A: Application> Core<A> {
     }
 
     pub fn redraw(&mut self) -> Result<Flow, RunError> {
+        #[cfg(feature = "layer-shell")]
+        if cfg!(layer_trace) {
+            eprintln!(
+                "[layer-trace] Core {:p} redraw slot={:?} output={:?}",
+                self as *const _, self.layer_slot, self.layer_output
+            );
+        }
         let size = self.host.physical_size();
         if self.suspended || self.occluded || size.width == 0 || size.height == 0 {
             self.render_deferred = true;

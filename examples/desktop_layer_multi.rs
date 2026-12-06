@@ -3,7 +3,8 @@ use blit_demo::{CanvasConfig, CanvasLayout, ITEMS, ItemSizing, ScrollDemo, Trans
 use blit_desktop::{
     Application, EventLoopProxy, TaskScope,
     layer::{
-        Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerMultiConfig, Margin, OutputSelector, run_layer_multi,
+        Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerMultiConfig, LayerWindow, Margin, OutputSelector,
+        run_layer_multi,
     },
     wgpu::{self, AlphaPreference},
 };
@@ -72,7 +73,15 @@ fn main() {
                 ..wgpu::Config::default()
             };
             let graphics = wgpu::Backend::new(text_backend(), config).alpha(AlphaPreference::PreMultiplied);
-            DesktopContext::new(graphics)
+            let mut window = LayerWindow::new(DesktopContext::new(graphics));
+            if let Some(name) = &output.name {
+                window = match name.as_str() {
+                    "HDMI-A-1" => window.size(2560, 40),
+                    "eDP-1" => window.size(0, 28),
+                    _ => window,
+                };
+            }
+            window
         },
     })
     .unwrap();

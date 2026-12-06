@@ -19,7 +19,7 @@ impl Request {
     fn apply(self, layer: &LayerSurface, anchor: &mut Anchor) {
         match self {
             Self::SetSize(width, height) => {
-                validate_size((width, height), *anchor);
+                validate_size((width, height), *anchor, None);
                 layer.set_size(width, height);
             }
             Self::SetAnchor(next) => {

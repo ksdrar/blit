@@ -28,17 +28,18 @@ pub(super) fn multi_selector(selector: &OutputSelector) -> bool {
 
 /// a zero dimension requires both opposite anchors, otherwise the compositor rejects the surface
 /// with a protocol error. Fail early with the reason instead of letting that happen.
-pub(super) fn validate_size(size: (u32, u32), anchor: Anchor) {
+pub(super) fn validate_size(size: (u32, u32), anchor: Anchor, output: Option<&str>) {
+    let where_ = output.map_or_else(String::new, |name| format!(" on output {name}"));
     if size.0 == 0 && !anchor.contains(Anchor::LEFT | Anchor::RIGHT) {
         panic!(
-            "layer width is 0 but both LEFT and RIGHT anchors are not set: \
+            "layer width is 0{where_} but both LEFT and RIGHT anchors are not set: \
              zwlr_layer_surface_v1 requires opposite anchors on an axis when its size is 0; \
              set an explicit width or anchor both LEFT and RIGHT"
         );
     }
     if size.1 == 0 && !anchor.contains(Anchor::TOP | Anchor::BOTTOM) {
         panic!(
-            "layer height is 0 but both TOP and BOTTOM anchors are not set: \
+            "layer height is 0{where_} but both TOP and BOTTOM anchors are not set: \
              zwlr_layer_surface_v1 requires opposite anchors on an axis when its size is 0; \
              set an explicit height or anchor both TOP and BOTTOM"
         );
@@ -148,6 +149,26 @@ impl LayerOutput {
     }
 }
 
+/// one window created by a multi-output context factory
+///
+/// a `None` size inherits `LayerMultiConfig::size`; use [`LayerWindow::size`] to override it
+/// for a specific output
+pub struct LayerWindow<C> {
+    pub context: C,
+    pub size: Option<(u32, u32)>,
+}
+
+impl<C> LayerWindow<C> {
+    pub fn new(context: C) -> Self {
+        Self { context, size: None }
+    }
+
+    pub fn size(mut self, width: u32, height: u32) -> Self {
+        self.size = Some((width, height));
+        self
+    }
+}
+
 /// settings for a layer surface
 pub struct LayerConfig<C> {
     pub context: C,
@@ -217,7 +238,7 @@ pub struct LayerMultiConfig<F> {
     pub margin: Margin,
     pub keyboard: KeyboardInteractivity,
     pub output: OutputSelector,
-    /// called once per output, including outputs connected while running
+    /// called once per output, including outputs connected while running; may override the size
     pub make_context: F,
 }
 
@@ -236,7 +257,8 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
         }
         let settings = config.settings();
         let mut context = Some(config.context);
-        let make_context = Box::new(move |_: &LayerOutput| context.take().expect("one layer surface"));
+        let make_context =
+            Box::new(move |_: &LayerOutput| LayerWindow::new(context.take().expect("one layer surface")));
         Ok(Self {
             state: state::State::new(settings, make_context, false)?,
         })
@@ -245,7 +267,7 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     /// creates one layer surface per selected output
     pub fn new_multi<F>(config: LayerMultiConfig<F>) -> Result<Self, RunError>
     where
-        F: FnMut(&LayerOutput) -> A::Context + 'static,
+        F: FnMut(&LayerOutput) -> LayerWindow<A::Context> + 'static,
     {
         if !multi_selector(&config.output) {
             return Err(RunError::Wayland(
@@ -280,7 +302,7 @@ where
 pub fn run_layer_multi<A, F>(config: LayerMultiConfig<F>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
-    F: FnMut(&LayerOutput) -> A::Context + 'static,
+    F: FnMut(&LayerOutput) -> LayerWindow<A::Context> + 'static,
 {
     let mut session = LayerSession::<A>::new_multi(config)?;
     while session.pump(None)? {}
@@ -303,20 +325,37 @@ mod tests {
 
     #[test]
     fn zero_size_with_opposite_anchors_is_valid() {
-        validate_size((0, 32), Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-        validate_size((0, 0), Anchor::TOP | Anchor::RIGHT | Anchor::BOTTOM | Anchor::LEFT);
-        validate_size((420, 160), Anchor::empty());
+        validate_size((0, 32), Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, None);
+        validate_size(
+            (0, 0),
+            Anchor::TOP | Anchor::RIGHT | Anchor::BOTTOM | Anchor::LEFT,
+            None,
+        );
+        validate_size((420, 160), Anchor::empty(), None);
     }
 
     #[test]
     #[should_panic(expected = "both LEFT and RIGHT anchors are not set")]
     fn zero_width_without_both_horizontal_anchors_panics() {
-        validate_size((0, 32), Anchor::TOP | Anchor::LEFT);
+        validate_size((0, 32), Anchor::TOP | Anchor::LEFT, None);
     }
 
     #[test]
     #[should_panic(expected = "both TOP and BOTTOM anchors are not set")]
     fn zero_height_without_both_vertical_anchors_panics() {
-        validate_size((420, 0), Anchor::TOP | Anchor::LEFT);
+        validate_size((420, 0), Anchor::TOP | Anchor::LEFT, None);
+    }
+
+    #[test]
+    fn layer_window_size_override() {
+        let window = super::LayerWindow::new(()).size(2560, 40);
+        assert_eq!(window.size, Some((2560, 40)));
+        assert_eq!(super::LayerWindow::new(()).size, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "on output HDMI-A-1")]
+    fn invalid_size_names_the_output() {
+        validate_size((0, 32), Anchor::TOP | Anchor::LEFT, Some("HDMI-A-1"));
     }
 }

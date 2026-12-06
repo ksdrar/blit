@@ -35,6 +35,8 @@
 //! `run_layer_multi` creates one layer surface per selected output, with an independent
 //! application and context for each. Use `OutputSelector::All` for every connected monitor or
 //! `OutputSelector::Names` for a subset; outputs connected while running are added automatically.
+//! The factory receives a `LayerOutput` and returns a `LayerWindow`; use `LayerWindow::size` to
+//! override the surface size for a specific monitor.
 //!
 //! # custom context
 //!
@@ -96,6 +98,11 @@ pub trait GraphicsBackend: blit_gui::Context + 'static {
 
     fn suspend(&mut self);
 
+    /// releases all surface-specific GPU resources
+    fn shutdown(&mut self) {
+        self.suspend();
+    }
+
     fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), GraphicsError>;
 
     fn set_scale(&mut self, scale: f32);
@@ -103,6 +110,20 @@ pub trait GraphicsBackend: blit_gui::Context + 'static {
     fn push_clip(&mut self, area: LogicalRect, radius: BorderRadius);
 
     fn pop_clip(&mut self);
+
+    /// associates the backend with its layer window for diagnostics
+    #[cfg(feature = "layer-shell")]
+    fn set_layer_identity(&mut self, _slot: usize, _output: Option<String>) {}
+
+    /// injects the session's shared GPU context before the backend resumes
+    #[cfg(feature = "layer-shell")]
+    fn set_shared(&mut self, _handle: wgpu::SharedHandle) {}
+
+    /// returns the shared GPU context after the backend has resumed
+    #[cfg(feature = "layer-shell")]
+    fn share_handle(&self) -> Option<wgpu::SharedHandle> {
+        None
+    }
 
     /// registers backend specific stages with the frame profiler
     fn register_profiler(&mut self, _profiler: &mut FrameProfiler) {}
