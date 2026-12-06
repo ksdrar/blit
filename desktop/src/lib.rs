@@ -185,6 +185,11 @@ pub enum RunError {
     Wayland(String),
     /// the compositor does not support `zwlr_layer_shell_v1`
     LayerShellUnavailable,
+    /// a named output is not connected; only reported for `OutputSelector::Name`
+    OutputNotFound {
+        requested: String,
+        connected: Vec<String>,
+    },
 }
 
 impl fmt::Display for RunError {
@@ -195,6 +200,17 @@ impl fmt::Display for RunError {
             Self::Graphics(error) => error.fmt(formatter),
             Self::Wayland(message) => write!(formatter, "wayland error: {message}"),
             Self::LayerShellUnavailable => write!(formatter, "compositor does not support zwlr_layer_shell_v1"),
+            Self::OutputNotFound { requested, connected } if connected.is_empty() => {
+                write!(
+                    formatter,
+                    "no output named {requested:?} is connected (no outputs connected)"
+                )
+            }
+            Self::OutputNotFound { requested, connected } => write!(
+                formatter,
+                "no output named {requested:?} is connected (connected: {})",
+                connected.join(", ")
+            ),
         }
     }
 }

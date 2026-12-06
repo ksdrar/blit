@@ -30,8 +30,9 @@ pub(crate) enum Waker<T: 'static> {
     Winit(WinitEventLoopProxy<Event<T>>),
     #[cfg(feature = "layer-shell")]
     Layer {
-        sender: smithay_client_toolkit::reexports::calloop::channel::Sender<(usize, Event<T>)>,
+        sender: smithay_client_toolkit::reexports::calloop::channel::Sender<(usize, u64, Event<T>)>,
         window: usize,
+        generation: u64,
     },
 }
 
@@ -40,9 +41,14 @@ impl<T> Clone for Waker<T> {
         match self {
             Self::Winit(proxy) => Self::Winit(proxy.clone()),
             #[cfg(feature = "layer-shell")]
-            Self::Layer { sender, window } => Self::Layer {
+            Self::Layer {
+                sender,
+                window,
+                generation,
+            } => Self::Layer {
                 sender: sender.clone(),
                 window: *window,
+                generation: *generation,
             },
         }
     }
@@ -53,7 +59,11 @@ impl<T> Waker<T> {
         match self {
             Self::Winit(proxy) => proxy.send_event(event).map_err(|error| error.0),
             #[cfg(feature = "layer-shell")]
-            Self::Layer { sender, window } => sender.send((*window, event)).map_err(|error| error.0.1),
+            Self::Layer {
+                sender,
+                window,
+                generation,
+            } => sender.send((*window, *generation, event)).map_err(|error| error.0.2),
         }
     }
 }

@@ -166,6 +166,14 @@ impl<A: Application> Core<A> {
         self.cancel_inputs();
     }
 
+    /// releases the surface and returns the context, keeping the renderer so it can resume on
+    /// a new host (used to recycle a context for a reconnected output)
+    #[cfg(feature = "layer-shell")]
+    pub fn into_context(mut self) -> A::Context {
+        self.suspend();
+        self.context
+    }
+
     pub fn scale(&self) -> f32 {
         self.host.scale_factor() as f32 * self.ui_scale
     }

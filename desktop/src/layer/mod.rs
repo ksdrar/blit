@@ -110,6 +110,7 @@ pub enum KeyboardInteractivity {
 pub enum OutputSelector {
     #[default]
     Default,
+    /// a single named output; the session errors if it is not connected when it starts
     Name(String),
     /// one layer surface on each named output, created as outputs appear
     Names(Vec<String>),
@@ -256,11 +257,8 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
             ));
         }
         let settings = config.settings();
-        let mut context = Some(config.context);
-        let make_context =
-            Box::new(move |_: &LayerOutput| LayerWindow::new(context.take().expect("one layer surface")));
         Ok(Self {
-            state: state::State::new(settings, make_context, false)?,
+            state: state::State::new(settings, state::ContextSource::Single(Some(config.context)), false)?,
         })
     }
 
@@ -275,9 +273,12 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
             ));
         }
         let settings = config.to_settings();
-        let make_context = Box::new(config.make_context);
         Ok(Self {
-            state: state::State::new(settings, make_context, true)?,
+            state: state::State::new(
+                settings,
+                state::ContextSource::Multi(Box::new(config.make_context)),
+                true,
+            )?,
         })
     }
 
@@ -288,7 +289,10 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     }
 }
 
-/// runs a layer surface until the compositor closes it or the application quits
+/// runs a layer surface until the application quits
+///
+/// with `OutputSelector::Default` a compositor close also ends the session; a named output
+/// stays alive and its surface is recreated when the output reconnects
 pub fn run_layer<A>(config: LayerConfig<A::Context>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
@@ -299,6 +303,9 @@ where
 }
 
 /// runs one layer surface per selected output until the session ends
+///
+/// outputs may disconnect and reconnect; a surface is created again for each output that
+/// comes back
 pub fn run_layer_multi<A, F>(config: LayerMultiConfig<F>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,

@@ -86,6 +86,14 @@ pub(super) struct Window<A: LayerApp> {
     pub(super) anchor: Anchor,
     pub(super) first_configure: bool,
     pub(super) axis_active: bool,
+    // identifies this window instance while its slot may be reused
+    pub(super) generation: u64,
+}
+
+/// where layer contexts come from: one for the single-window entry point, a factory for multi
+pub(super) enum ContextSource<C> {
+    Single(Option<C>),
+    Multi(Box<dyn FnMut(&LayerOutput) -> LayerWindow<C>>),
 }
 
 /// state reached from wayland callbacks and calloop sources
@@ -93,7 +101,7 @@ pub(crate) struct Inner<A: LayerApp> {
     pub conn: Connection,
     // keeps the channel open until every core owns a waker
     #[allow(dead_code)]
-    pub sender: Sender<(usize, Event<A::Input>)>,
+    pub sender: Sender<(usize, u64, Event<A::Input>)>,
     pub ping: Ping,
     pub exit: bool,
     pub error: Option<RunError>,
@@ -128,9 +136,22 @@ pub(crate) struct Inner<A: LayerApp> {
 
     settings: LayerSettings,
     selector: OutputSelector,
-    make_context: Box<dyn FnMut(&LayerOutput) -> LayerWindow<A::Context>>,
+    contexts: ContextSource<A::Context>,
+    // recycled single-window contexts, reused when a reconnected output creates a window again
+    spare_contexts: Vec<A::Context>,
     multi: bool,
-    saw_window: bool,
+    // outputs are enumerated once after the first dispatch, when sctk has their info
+    outputs_checked: bool,
+    next_generation: u64,
+}
+
+fn selector_matches(selector: &OutputSelector, name: Option<&str>) -> bool {
+    match selector {
+        OutputSelector::All => true,
+        OutputSelector::Names(names) => name.is_some_and(|name| names.iter().any(|wanted| wanted == name)),
+        OutputSelector::Name(wanted) => name == Some(wanted.as_str()),
+        OutputSelector::Default => false,
+    }
 }
 
 /// resolves a configure size, preferring the compositor, then the last request,
@@ -152,11 +173,7 @@ fn resolve_configure_size(new_size: (u32, u32), requested: (u32, u32), logical: 
 }
 
 impl<A: LayerApp> State<A> {
-    pub fn new(
-        settings: LayerSettings,
-        make_context: Box<dyn FnMut(&LayerOutput) -> LayerWindow<A::Context>>,
-        multi: bool,
-    ) -> Result<Self, RunError> {
+    pub fn new(settings: LayerSettings, contexts: ContextSource<A::Context>, multi: bool) -> Result<Self, RunError> {
         let conn = Connection::connect_to_env().map_err(|error| RunError::Wayland(error.to_string()))?;
         let (globals, event_queue) =
             registry_queue_init(&conn).map_err(|error| RunError::Wayland(error.to_string()))?;
@@ -182,8 +199,8 @@ impl<A: LayerApp> State<A> {
         let (sender, channel) = channel();
         handle
             .insert_source(channel, |event, _, inner: &mut Inner<A>| {
-                if let ChannelEvent::Msg((slot, event)) = event {
-                    inner.handle_event(slot, event);
+                if let ChannelEvent::Msg((slot, generation, event)) = event {
+                    inner.handle_event(slot, generation, event);
                 }
             })
             .map_err(|error| RunError::Wayland(error.to_string()))?;
@@ -224,9 +241,11 @@ impl<A: LayerApp> State<A> {
             output_state,
             settings,
             selector,
-            make_context,
+            contexts,
+            spare_contexts: Vec::new(),
             multi,
-            saw_window: false,
+            outputs_checked: false,
+            next_generation: 1,
         };
 
         // named outputs are created from OutputHandler::new_output, which sctk fires after
@@ -265,28 +284,70 @@ impl<A: LayerApp> State<A> {
         if let Err(error) = self.event_loop.dispatch(wake.or(timeout), &mut self.inner) {
             return Err(RunError::Wayland(error.to_string()));
         }
+        self.inner.check_outputs()?;
         self.inner.tick()
     }
 }
 
 impl<A: LayerApp> Inner<A> {
     fn wants_output(&self, output: &wl_output::WlOutput) -> bool {
-        match &self.selector {
-            OutputSelector::All => true,
-            OutputSelector::Names(names) => self
-                .output_state
-                .info(output)
-                .and_then(|info| info.name)
-                .is_some_and(|name| names.contains(&name)),
-            OutputSelector::Name(name) => {
-                self.output_state.info(output).and_then(|info| info.name).as_deref() == Some(name.as_str())
-            }
-            OutputSelector::Default => false,
+        let name = self.output_state.info(output).and_then(|info| info.name);
+        selector_matches(&self.selector, name.as_deref())
+    }
+
+    /// the name of every output, with a placeholder when the compositor exposes none
+    fn connected_outputs(&self) -> Vec<String> {
+        self.output_state
+            .outputs()
+            .map(|output| {
+                self.output_state
+                    .info(&output)
+                    .and_then(|info| info.name)
+                    .unwrap_or_else(|| "<unnamed>".into())
+            })
+            .collect()
+    }
+
+    /// runs once after the first dispatch: fails fast for a missing single output and warns for
+    /// the selectors that intentionally wait for hotplug
+    fn check_outputs(&mut self) -> Result<(), RunError> {
+        if self.outputs_checked {
+            return Ok(());
         }
+        self.outputs_checked = true;
+        let connected = self.connected_outputs();
+        match &self.selector {
+            OutputSelector::Name(name) => {
+                if !connected.iter().any(|output| output == name) {
+                    return Err(RunError::OutputNotFound {
+                        requested: name.clone(),
+                        connected,
+                    });
+                }
+            }
+            OutputSelector::Names(names) => {
+                let missing: Vec<&str> = names
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| !connected.iter().any(|output| output == name))
+                    .collect();
+                if !missing.is_empty() {
+                    eprintln!("warning: waiting for outputs: {}", missing.join(", "));
+                }
+            }
+            OutputSelector::All => {
+                if self.output_state.outputs().count() == 0 {
+                    eprintln!("warning: waiting for an output");
+                }
+            }
+            OutputSelector::Default => {}
+        }
+        Ok(())
     }
 
     fn create_window(&mut self, output: Option<wl_output::WlOutput>) {
-        if !self.multi && self.saw_window {
+        // single mode keeps at most one live window, but a closed one may be recreated on hotplug
+        if !self.multi && self.windows.iter().flatten().next().is_some() {
             return;
         }
         if let Some(output) = &output
@@ -305,7 +366,15 @@ impl<A: LayerApp> Inner<A> {
         let LayerWindow {
             mut context,
             size: size_override,
-        } = (self.make_context)(&layer_output);
+        } = match &mut self.contexts {
+            ContextSource::Single(context) => {
+                let Some(context) = context.take().or_else(|| self.spare_contexts.pop()) else {
+                    return;
+                };
+                LayerWindow::new(context)
+            }
+            ContextSource::Multi(factory) => factory(&layer_output),
+        };
         let settings = self.settings.clone();
         let size = size_override.unwrap_or(settings.size);
         validate_size(size, settings.anchor, layer_output.name.as_deref());
@@ -363,6 +432,8 @@ impl<A: LayerApp> Inner<A> {
             self.windows.push(None);
             self.windows.len() - 1
         });
+        let generation = self.next_generation;
+        self.next_generation += 1;
         let surface_handle = layer.wl_surface().clone();
         self.surface_slots.insert(surface_handle.id(), slot);
         if let Some(output) = &output {
@@ -371,7 +442,6 @@ impl<A: LayerApp> Inner<A> {
         if let Some(scale_object) = &fractional_scale_object {
             self.fractional_slots.insert(scale_object.id(), slot);
         }
-        self.saw_window = true;
         self.windows[slot] = Some(Window {
             layer,
             output,
@@ -384,6 +454,7 @@ impl<A: LayerApp> Inner<A> {
                 inner: Waker::Layer {
                     sender: self.sender.clone(),
                     window: slot,
+                    generation,
                 },
             },
             pending_events: Vec::new(),
@@ -396,6 +467,7 @@ impl<A: LayerApp> Inner<A> {
             anchor: settings.anchor,
             first_configure: true,
             axis_active: false,
+            generation,
         });
     }
 
@@ -418,16 +490,33 @@ impl<A: LayerApp> Inner<A> {
                 window.layer.wl_surface().id()
             );
         }
-        // release this window's surface and renderer; the shared GPU stays alive for other windows
-        if let Some(mut core) = window.core {
-            let core_ptr = &core as *const _;
-            core.shutdown();
-            if trace {
-                eprintln!("[layer-trace] close_window slot={slot} dropping core/context {core_ptr:p}");
+        // a single-window session keeps its context so a reconnected output can create a window
+        // again; multi sessions release everything belonging to this surface
+        let recycle =
+            matches!(&self.contexts, ContextSource::Single(_)) && !matches!(self.selector, OutputSelector::Default);
+        let (core, context) = (window.core, window.context);
+        if recycle {
+            let recycled = match core {
+                Some(core) => Some(core.into_context()),
+                None => context,
+            };
+            if let Some(mut context) = recycled {
+                // Core::new rebinds these when the context is reused
+                let desktop = context.as_mut();
+                desktop.clipboard = None;
+                desktop.host = None;
+                desktop.pending_paste = None;
+                desktop.paste_requested = false;
+                desktop.quit = false;
+                // stages are registered again when the context is reused
+                desktop.profiler = Default::default();
+                self.spare_contexts.push(context);
             }
+        } else if let Some(mut core) = core {
+            core.shutdown();
         }
         if trace {
-            eprintln!("[layer-trace] close_window slot={slot} core dropped");
+            eprintln!("[layer-trace] close_window slot={slot} surface released");
         }
         self.surface_slots.remove(&window.layer.wl_surface().id());
         if let Some(output) = &window.output {
@@ -443,7 +532,9 @@ impl<A: LayerApp> Inner<A> {
         }
         self.touch_slots.retain(|_, owner| *owner != slot);
         self.touch_positions.retain(|id, _| self.touch_slots.contains_key(id));
-        if self.saw_window && self.windows.iter().all(Option::is_none) {
+        // named and multi selectors stay alive without a window so a reconnected output can
+        // create one again; the default selector exits when the compositor closes its surface
+        if matches!(self.selector, OutputSelector::Default) && self.windows.iter().all(Option::is_none) {
             self.exit = true;
         }
         if trace {
@@ -451,10 +542,14 @@ impl<A: LayerApp> Inner<A> {
         }
     }
 
-    fn handle_event(&mut self, slot: usize, event: Event<A::Input>) {
+    fn handle_event(&mut self, slot: usize, generation: u64, event: Event<A::Input>) {
         let Some(window) = self.windows[slot].as_mut() else {
             return;
         };
+        // ignore events from a waker that outlived the window now occupying this slot
+        if window.generation != generation {
+            return;
+        }
         if let Some(core) = &mut window.core {
             core.handle_event(event);
         } else {
@@ -886,7 +981,7 @@ delegate_touch!(@<A: LayerApp> Inner<A>);
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_configure_size;
+    use super::{OutputSelector, resolve_configure_size, selector_matches};
 
     #[test]
     fn configure_size_prefers_compositor_then_request_then_logical() {
@@ -894,5 +989,22 @@ mod tests {
         assert_eq!(resolve_configure_size((0, 0), (800, 40), (640, 30)), (800, 40));
         assert_eq!(resolve_configure_size((0, 0), (0, 40), (640, 30)), (640, 40));
         assert_eq!(resolve_configure_size((0, 0), (0, 0), (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn selectors_match_output_names() {
+        assert!(selector_matches(&OutputSelector::All, None));
+        assert!(selector_matches(&OutputSelector::All, Some("eDP-1")));
+        assert!(!selector_matches(&OutputSelector::Default, Some("eDP-1")));
+        assert!(selector_matches(&OutputSelector::Name("eDP-1".into()), Some("eDP-1")));
+        assert!(!selector_matches(
+            &OutputSelector::Name("eDP-1".into()),
+            Some("HDMI-A-1")
+        ));
+        assert!(!selector_matches(&OutputSelector::Name("eDP-1".into()), None));
+        let names = OutputSelector::Names(vec!["eDP-1".into(), "DP-2".into()]);
+        assert!(selector_matches(&names, Some("DP-2")));
+        assert!(!selector_matches(&names, Some("HDMI-A-1")));
+        assert!(!selector_matches(&names, None));
     }
 }
