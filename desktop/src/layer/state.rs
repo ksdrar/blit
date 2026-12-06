@@ -145,6 +145,15 @@ pub(crate) struct Inner<A: LayerApp> {
     next_generation: u64,
 }
 
+/// the shorter of the next app deadline and the caller's timeout; `None` means no limit
+fn wait_time(wake: Option<Duration>, timeout: Option<Duration>) -> Option<Duration> {
+    match (wake, timeout) {
+        (Some(wake), Some(timeout)) => Some(wake.min(timeout)),
+        (Some(wake), None) => Some(wake),
+        (None, timeout) => timeout,
+    }
+}
+
 fn selector_matches(selector: &OutputSelector, name: Option<&str>) -> bool {
     match selector {
         OutputSelector::All => true,
@@ -257,6 +266,8 @@ impl<A: LayerApp> State<A> {
         Ok(Self { event_loop, inner })
     }
 
+    /// dispatches one event loop iteration, waiting at most `timeout` or until the next app
+    /// deadline if that is sooner; `None` waits indefinitely
     pub fn pump(&mut self, timeout: Option<Duration>) -> Result<bool, RunError> {
         if self.inner.exit {
             return Ok(false);
@@ -281,7 +292,7 @@ impl<A: LayerApp> State<A> {
                 _ => {}
             }
         }
-        if let Err(error) = self.event_loop.dispatch(wake.or(timeout), &mut self.inner) {
+        if let Err(error) = self.event_loop.dispatch(wait_time(wake, timeout), &mut self.inner) {
             return Err(RunError::Wayland(error.to_string()));
         }
         self.inner.check_outputs()?;
@@ -981,7 +992,8 @@ delegate_touch!(@<A: LayerApp> Inner<A>);
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputSelector, resolve_configure_size, selector_matches};
+    use super::{OutputSelector, resolve_configure_size, selector_matches, wait_time};
+    use std::time::Duration;
 
     #[test]
     fn configure_size_prefers_compositor_then_request_then_logical() {
@@ -989,6 +1001,18 @@ mod tests {
         assert_eq!(resolve_configure_size((0, 0), (800, 40), (640, 30)), (800, 40));
         assert_eq!(resolve_configure_size((0, 0), (0, 40), (640, 30)), (640, 40));
         assert_eq!(resolve_configure_size((0, 0), (0, 0), (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn wait_time_caps_the_app_deadline_with_the_timeout() {
+        let short = Duration::from_millis(5);
+        let long = Duration::from_millis(10);
+        assert_eq!(wait_time(Some(short), Some(long)), Some(short));
+        assert_eq!(wait_time(Some(long), Some(short)), Some(short));
+        assert_eq!(wait_time(Some(short), None), Some(short));
+        assert_eq!(wait_time(None, Some(short)), Some(short));
+        assert_eq!(wait_time(None, None), None);
+        assert_eq!(wait_time(Some(Duration::ZERO), Some(long)), Some(Duration::ZERO));
     }
 
     #[test]

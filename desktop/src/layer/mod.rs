@@ -283,7 +283,9 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     }
 
     /// waits for and handles one event loop iteration
-    /// returns false when the application exits
+    ///
+    /// waits at most `timeout`, or until the next app deadline if that is sooner; `None`
+    /// waits indefinitely. returns false when the application exits
     pub fn pump(&mut self, timeout: Option<Duration>) -> Result<bool, RunError> {
         self.state.pump(timeout)
     }
