@@ -210,11 +210,15 @@ impl GraphicsBackend for Backend {
             if cfg!(layer_trace) {
                 eprintln!("[layer-trace] wgpu {:p} resume: requesting adapter", self as *const _);
             }
-            let instance = self.instance.take().expect("GPU instance");
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            }))?;
+            let adapter = pollster::block_on(
+                self.instance
+                    .as_ref()
+                    .ok_or_else(|| IoError::other("GPU instance is not available"))?
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        compatible_surface: Some(&surface),
+                        ..Default::default()
+                    }),
+            )?;
             #[cfg(feature = "layer-shell")]
             if cfg!(layer_trace) {
                 eprintln!("[layer-trace] wgpu {:p} resume: adapter ready", self as *const _);
@@ -235,6 +239,8 @@ impl GraphicsBackend for Backend {
                     self as *const _, &adapter, &device
                 );
             }
+            // only move the instance once everything succeeded, so a failed resume can retry
+            let instance = self.instance.take().expect("GPU instance");
             let shared = Arc::new(SharedGpu {
                 adapter,
                 device,
