@@ -27,22 +27,30 @@ pub(super) fn multi_selector(selector: &OutputSelector) -> bool {
 }
 
 /// a zero dimension requires both opposite anchors, otherwise the compositor rejects the surface
-/// with a protocol error. Fail early with the reason instead of letting that happen.
-pub(super) fn validate_size(size: (u32, u32), anchor: Anchor, output: Option<&str>) {
+/// with a protocol error. Returns the reason instead of letting that happen.
+pub(super) fn size_error(size: (u32, u32), anchor: Anchor, output: Option<&str>) -> Option<String> {
     let where_ = output.map_or_else(String::new, |name| format!(" on output {name}"));
     if size.0 == 0 && !anchor.contains(Anchor::LEFT | Anchor::RIGHT) {
-        panic!(
+        return Some(format!(
             "layer width is 0{where_} but both LEFT and RIGHT anchors are not set: \
              zwlr_layer_surface_v1 requires opposite anchors on an axis when its size is 0; \
              set an explicit width or anchor both LEFT and RIGHT"
-        );
+        ));
     }
     if size.1 == 0 && !anchor.contains(Anchor::TOP | Anchor::BOTTOM) {
-        panic!(
+        return Some(format!(
             "layer height is 0{where_} but both TOP and BOTTOM anchors are not set: \
              zwlr_layer_surface_v1 requires opposite anchors on an axis when its size is 0; \
              set an explicit height or anchor both TOP and BOTTOM"
-        );
+        ));
+    }
+    None
+}
+
+/// the startup variant of size_error, failing loudly on an invalid initial configuration
+pub(super) fn validate_size(size: (u32, u32), anchor: Anchor, output: Option<&str>) {
+    if let Some(message) = size_error(size, anchor, output) {
+        panic!("{message}");
     }
 }
 
@@ -320,7 +328,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Anchor, OutputSelector, multi_selector, single_selector, validate_size};
+    use super::{Anchor, OutputSelector, multi_selector, single_selector, size_error, validate_size};
 
     #[test]
     fn selectors_route_to_the_right_entry_point() {
@@ -330,6 +338,23 @@ mod tests {
         assert!(multi_selector(&OutputSelector::All));
         assert!(multi_selector(&OutputSelector::Names(vec!["eDP-1".into()])));
         assert!(!multi_selector(&OutputSelector::Name("HDMI-A-1".into())));
+    }
+
+    #[test]
+    fn size_error_reports_invalid_anchor_size_pairs() {
+        assert!(size_error((0, 32), Anchor::TOP | Anchor::LEFT, None).is_some());
+        assert!(size_error((0, 32), Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, None).is_none());
+        assert!(size_error((420, 0), Anchor::TOP | Anchor::BOTTOM, None).is_none());
+        assert!(size_error((420, 0), Anchor::TOP, None).is_some());
+        assert!(size_error((420, 160), Anchor::empty(), None).is_none());
+        assert!(
+            size_error(
+                (0, 0),
+                Anchor::TOP | Anchor::RIGHT | Anchor::BOTTOM | Anchor::LEFT,
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]

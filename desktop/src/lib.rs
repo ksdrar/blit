@@ -190,6 +190,8 @@ pub enum RunError {
         requested: String,
         connected: Vec<String>,
     },
+    /// a layer surface setting would be rejected by the compositor
+    InvalidLayerConfig(String),
 }
 
 impl fmt::Display for RunError {
@@ -211,6 +213,9 @@ impl fmt::Display for RunError {
                 "no output named {requested:?} is connected (connected: {})",
                 connected.join(", ")
             ),
+            Self::InvalidLayerConfig(message) => {
+                write!(formatter, "invalid layer configuration: {message}")
+            }
         }
     }
 }

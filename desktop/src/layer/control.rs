@@ -3,7 +3,9 @@ use smithay_client_toolkit::{
     shell::wlr_layer::{Anchor as SctkAnchor, KeyboardInteractivity as SctkKeyboard, Layer as SctkLayer, LayerSurface},
 };
 
-use super::{Anchor, KeyboardInteractivity, Layer, Margin, validate_size};
+use crate::RunError;
+
+use super::{Anchor, KeyboardInteractivity, Layer, Margin, size_error};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Request {
@@ -16,14 +18,25 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    fn apply(self, layer: &LayerSurface, anchor: &mut Anchor, requested: &mut (u32, u32)) {
+    fn apply(
+        self,
+        layer: &LayerSurface,
+        anchor: &mut Anchor,
+        requested: &mut (u32, u32),
+        output: Option<&str>,
+    ) -> Result<(), RunError> {
         match self {
             Self::SetSize(width, height) => {
-                validate_size((width, height), *anchor, None);
+                if let Some(message) = size_error((width, height), *anchor, output) {
+                    return Err(RunError::InvalidLayerConfig(message));
+                }
                 layer.set_size(width, height);
                 *requested = (width, height);
             }
             Self::SetAnchor(next) => {
+                if let Some(message) = size_error(*requested, next, output) {
+                    return Err(RunError::InvalidLayerConfig(message));
+                }
                 *anchor = next;
                 layer.set_anchor(SctkAnchor::from_bits_truncate(next.bits()));
             }
@@ -41,6 +54,7 @@ impl Request {
                 KeyboardInteractivity::Exclusive => SctkKeyboard::Exclusive,
             }),
         }
+        Ok(())
     }
 }
 
@@ -88,16 +102,18 @@ pub(crate) fn drain(
     layer: &LayerSurface,
     anchor: &mut Anchor,
     requested: &mut (u32, u32),
-) {
+    output: Option<&str>,
+) -> Result<(), RunError> {
     let Some(control) = control else {
-        return;
+        return Ok(());
     };
     let requests = control.take_requests();
     if requests.is_empty() {
-        return;
+        return Ok(());
     }
     for request in requests {
-        request.apply(layer, anchor, requested);
+        request.apply(layer, anchor, requested, output)?;
     }
     layer.commit();
+    Ok(())
 }

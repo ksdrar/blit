@@ -687,7 +687,13 @@ impl<A: LayerApp> Inner<A> {
                 continue;
             };
             let control = window.core.as_mut().and_then(Core::layer_control_mut);
-            control::drain(control, &window.layer, &mut window.anchor, &mut window.requested_size);
+            control::drain(
+                control,
+                &window.layer,
+                &mut window.anchor,
+                &mut window.requested_size,
+                window.output_name.as_deref(),
+            )?;
             let can_present = window.host.as_ref().is_some_and(|host| host.can_present());
             let redraw = can_present && window.host.as_ref().is_some_and(|host| host.take_redraw());
             if can_present
