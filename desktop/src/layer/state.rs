@@ -100,6 +100,8 @@ pub(super) enum ContextSource<C> {
 /// state reached from wayland callbacks and calloop sources
 pub(crate) struct Inner<A: LayerApp> {
     pub conn: Connection,
+    // one clipboard worker for the whole session, shared by every window
+    shared_clipboard: Option<crate::clipboard::Clipboard>,
     // keeps the channel open until every core owns a waker
     #[allow(dead_code)]
     pub sender: Sender<(usize, u64, Event<A::Input>)>,
@@ -230,6 +232,7 @@ impl<A: LayerApp> State<A> {
         let selector = settings.output.clone();
         let mut inner = Inner {
             conn,
+            shared_clipboard: None,
             sender: sender.clone(),
             ping,
             exit: false,
@@ -675,7 +678,22 @@ impl<A: LayerApp> Inner<A> {
             if let Some(handle) = self.shared_gpu.clone() {
                 context.as_mut().graphics.set_shared(handle);
             }
-            let mut core = Core::new(host, context, window.stages, window.input.clone(), true)?;
+            let clipboard = match &self.shared_clipboard {
+                Some(clipboard) => clipboard.clone(),
+                None => {
+                    let clipboard = crate::clipboard::Clipboard::from_connection(self.conn.clone());
+                    self.shared_clipboard = Some(clipboard.clone());
+                    clipboard
+                }
+            };
+            let mut core = Core::new(
+                host,
+                context,
+                window.stages,
+                window.input.clone(),
+                true,
+                Some(clipboard),
+            )?;
             core.set_layer_identity(slot, window.output_name.clone());
             if self.shared_gpu.is_none() {
                 self.shared_gpu = core.share_handle();

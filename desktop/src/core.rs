@@ -77,13 +77,14 @@ impl<A: Application> Core<A> {
         stages: Stages,
         input: EventLoopProxy<A::Input>,
         layer: bool,
+        clipboard: Option<Clipboard>,
     ) -> Result<Self, RunError> {
         let size = host.physical_size();
         {
             let desktop = context.as_mut();
             desktop.graphics.resume(host.clone())?;
             desktop.graphics.set_scale(host.scale_factor() as f32);
-            desktop.clipboard = Clipboard::new(host.clone());
+            desktop.clipboard = clipboard;
             desktop.host = Some(host.clone());
             #[cfg(feature = "layer-shell")]
             if layer {

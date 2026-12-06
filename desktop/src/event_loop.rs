@@ -16,6 +16,7 @@ use winit::{
 
 use crate::{
     Application, Config, EventLoopProxy, GraphicsBackend, RunError,
+    clipboard::Clipboard,
     core::{Core, Flow, Stages, Wake},
 };
 
@@ -194,7 +195,8 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
             Err(error) => return self.fail(event_loop, error),
         };
         self.window_id = Some(window.id());
-        let core = match Core::new(window, context, stages, input, false) {
+        let clipboard = Clipboard::new(window.clone());
+        let core = match Core::new(window, context, stages, input, false, clipboard) {
             Ok(core) => core,
             Err(error) => return self.fail(event_loop, error),
         };
