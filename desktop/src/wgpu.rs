@@ -33,30 +33,8 @@ struct SharedGpu {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    format: wgpu::TextureFormat,
-    alpha: AlphaPreference,
     // dropped last, after the device that was created from it
     instance: wgpu::Instance,
-}
-
-impl SharedGpu {
-    fn surface_config(
-        &self,
-        surface: &wgpu::Surface<'_>,
-        width: u32,
-        height: u32,
-    ) -> Result<SurfaceConfiguration, IoError> {
-        let mut config = surface
-            .get_default_config(&self.adapter, width, height)
-            .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
-        let capabilities = surface.get_capabilities(&self.adapter);
-        apply_alpha(&mut config, &capabilities, self.alpha);
-        if !capabilities.formats.contains(&self.format) {
-            return Err(IoError::other("GPU surface format changed"));
-        }
-        config.format = self.format;
-        Ok(config)
-    }
 }
 
 /// a cloneable handle to the session's GPU context
@@ -69,6 +47,8 @@ pub struct Backend {
     active: Option<Active>,
     renderer: Option<Renderer>,
     shared: Option<Arc<SharedGpu>>,
+    // the swapchain format this backend's renderer was built for
+    format: Option<wgpu::TextureFormat>,
     // only used until the first resume moves it into SharedGpu
     instance: Option<wgpu::Instance>,
     stages: Stages,
@@ -96,6 +76,7 @@ impl Backend {
             active: None,
             renderer: None,
             shared: None,
+            format: None,
             instance: Some(instance),
             stages: Stages::default(),
             alpha: AlphaPreference::default(),
@@ -222,8 +203,8 @@ impl GraphicsBackend for Backend {
             eprintln!("[layer-trace] wgpu {:p} resume: surface created", self as *const _);
         }
 
-        let surface_config = if let Some(shared) = &self.shared {
-            shared.surface_config(&surface, width, height)?
+        let shared = if let Some(shared) = self.shared.clone() {
+            shared
         } else {
             #[cfg(feature = "layer-shell")]
             if cfg!(layer_trace) {
@@ -237,21 +218,6 @@ impl GraphicsBackend for Backend {
             #[cfg(feature = "layer-shell")]
             if cfg!(layer_trace) {
                 eprintln!("[layer-trace] wgpu {:p} resume: adapter ready", self as *const _);
-            }
-            let mut surface_config = surface
-                .get_default_config(&adapter, width, height)
-                .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
-            let capabilities = surface.get_capabilities(&adapter);
-            apply_alpha(&mut surface_config, &capabilities, self.alpha);
-            let formats = capabilities.formats;
-            let linear_format = surface_config.format.remove_srgb_suffix();
-            if formats.contains(&linear_format) {
-                surface_config.format = linear_format;
-            } else {
-                surface_config.format = formats
-                    .into_iter()
-                    .find(|format| !format.is_srgb())
-                    .ok_or_else(|| IoError::other("GPU surface has no non-sRGB format"))?;
             }
             #[cfg(feature = "layer-shell")]
             if cfg!(layer_trace) {
@@ -273,16 +239,21 @@ impl GraphicsBackend for Backend {
                 adapter,
                 device,
                 queue,
-                format: surface_config.format,
-                alpha: self.alpha,
                 instance,
             });
-            self.shared = Some(shared);
-            surface_config
+            self.shared = Some(shared.clone());
+            shared
         };
 
+        let mut surface_config = surface
+            .get_default_config(&shared.adapter, width, height)
+            .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
+        let capabilities = surface.get_capabilities(&shared.adapter);
+        apply_alpha(&mut surface_config, &capabilities.alpha_modes, self.alpha);
+        surface_config.format = choose_format(surface_config.format, &capabilities.formats, self.format)?;
+        self.format = Some(surface_config.format);
+
         if self.renderer.is_none() {
-            let shared = self.shared.as_ref().expect("shared GPU");
             let (text, config) = self.pending.take().expect("GPU renderer config");
             self.renderer = Some(Renderer::new(
                 shared.device.clone(),
@@ -450,7 +421,13 @@ impl GraphicsBackend for Backend {
                             eprintln!("[layer-trace] wgpu {self_ptr:p} render slot={layer_slot:?}: recreate surface");
                         }
                         let surface = shared.instance.create_surface(active.host.clone())?;
-                        let config = shared.surface_config(&surface, active.config.width, active.config.height)?;
+                        let capabilities = surface.get_capabilities(&shared.adapter);
+                        let mut config = surface
+                            .get_default_config(&shared.adapter, active.config.width, active.config.height)
+                            .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
+                        apply_alpha(&mut config, &capabilities.alpha_modes, self.alpha);
+                        config.format =
+                            choose_format(config.format, &capabilities.formats, Some(active.config.format))?;
                         if trace {
                             #[cfg(feature = "layer-shell")]
                             eprintln!(
@@ -574,20 +551,114 @@ struct Active {
     host: Arc<dyn SurfaceHost>,
 }
 
+/// the alpha mode to apply, if the preference changes the surface default
+fn preferred_alpha_mode(
+    alpha_modes: &[wgpu::CompositeAlphaMode],
+    preference: AlphaPreference,
+) -> Option<wgpu::CompositeAlphaMode> {
+    if preference != AlphaPreference::PreMultiplied {
+        return None;
+    }
+    alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        .then_some(wgpu::CompositeAlphaMode::PreMultiplied)
+}
+
 fn apply_alpha(
     config: &mut SurfaceConfiguration,
-    capabilities: &wgpu::SurfaceCapabilities,
+    alpha_modes: &[wgpu::CompositeAlphaMode],
     preference: AlphaPreference,
 ) {
-    if preference != AlphaPreference::PreMultiplied {
-        return;
+    match preferred_alpha_mode(alpha_modes, preference) {
+        Some(mode) => config.alpha_mode = mode,
+        None if preference == AlphaPreference::PreMultiplied => {
+            eprintln!("warning: surface does not support premultiplied alpha; using the default mode");
+        }
+        None => {}
     }
-    if capabilities
-        .alpha_modes
-        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+}
+
+/// keeps a surface on the format its renderer was built for, or picks the first usable one
+fn choose_format(
+    default: wgpu::TextureFormat,
+    formats: &[wgpu::TextureFormat],
+    remembered: Option<wgpu::TextureFormat>,
+) -> Result<wgpu::TextureFormat, IoError> {
+    if let Some(format) = remembered {
+        return if formats.contains(&format) {
+            Ok(format)
+        } else {
+            Err(IoError::other(format!(
+                "output surface does not support the session's GPU format {format:?}"
+            )))
+        };
+    }
+    let linear = default.remove_srgb_suffix();
+    if formats.contains(&linear) {
+        return Ok(linear);
+    }
+    if default.is_srgb()
+        && let Some(format) = formats.iter().copied().find(|format| !format.is_srgb())
     {
-        config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
-    } else {
-        eprintln!("warning: surface does not support premultiplied alpha; using the default mode");
+        return Ok(format);
+    }
+    if formats.contains(&default) {
+        return Ok(default);
+    }
+    formats
+        .iter()
+        .copied()
+        .find(|format| !format.is_srgb())
+        .or_else(|| formats.first().copied())
+        .ok_or_else(|| IoError::other("GPU surface has no supported format"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AlphaPreference, choose_format, preferred_alpha_mode};
+    use wgpu::{CompositeAlphaMode, TextureFormat};
+
+    #[test]
+    fn format_prefers_linear_then_falls_back_to_non_srgb() {
+        let formats = [TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm];
+        assert_eq!(
+            choose_format(TextureFormat::Bgra8UnormSrgb, &formats, None).unwrap(),
+            TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            choose_format(TextureFormat::Bgra8UnormSrgb, &[TextureFormat::Bgra8UnormSrgb], None).unwrap(),
+            TextureFormat::Bgra8UnormSrgb
+        );
+        assert_eq!(
+            choose_format(TextureFormat::Bgra8UnormSrgb, &[TextureFormat::Rgba8UnormSrgb], None).unwrap(),
+            TextureFormat::Rgba8UnormSrgb
+        );
+        assert!(choose_format(TextureFormat::Bgra8UnormSrgb, &[], None).is_err());
+    }
+
+    #[test]
+    fn remembered_format_must_still_be_supported() {
+        let formats = [TextureFormat::Bgra8Unorm];
+        assert_eq!(
+            choose_format(TextureFormat::Bgra8UnormSrgb, &formats, Some(TextureFormat::Bgra8Unorm)).unwrap(),
+            TextureFormat::Bgra8Unorm
+        );
+        assert!(choose_format(TextureFormat::Bgra8UnormSrgb, &formats, Some(TextureFormat::Rgba8Unorm)).is_err());
+    }
+
+    #[test]
+    fn alpha_preference_only_applies_when_supported() {
+        assert_eq!(
+            preferred_alpha_mode(&[CompositeAlphaMode::PreMultiplied], AlphaPreference::PreMultiplied),
+            Some(CompositeAlphaMode::PreMultiplied)
+        );
+        assert_eq!(
+            preferred_alpha_mode(&[CompositeAlphaMode::Opaque], AlphaPreference::PreMultiplied),
+            None
+        );
+        assert_eq!(
+            preferred_alpha_mode(&[CompositeAlphaMode::PreMultiplied], AlphaPreference::Opaque),
+            None
+        );
     }
 }
