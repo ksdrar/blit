@@ -16,11 +16,12 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    fn apply(self, layer: &LayerSurface, anchor: &mut Anchor) {
+    fn apply(self, layer: &LayerSurface, anchor: &mut Anchor, requested: &mut (u32, u32)) {
         match self {
             Self::SetSize(width, height) => {
                 validate_size((width, height), *anchor, None);
                 layer.set_size(width, height);
+                *requested = (width, height);
             }
             Self::SetAnchor(next) => {
                 *anchor = next;
@@ -82,7 +83,12 @@ impl LayerControl {
 }
 
 /// applies queued requests and commits the surface once
-pub(crate) fn drain(control: Option<&mut LayerControl>, layer: &LayerSurface, anchor: &mut Anchor) {
+pub(crate) fn drain(
+    control: Option<&mut LayerControl>,
+    layer: &LayerSurface,
+    anchor: &mut Anchor,
+    requested: &mut (u32, u32),
+) {
     let Some(control) = control else {
         return;
     };
@@ -91,7 +97,7 @@ pub(crate) fn drain(control: Option<&mut LayerControl>, layer: &LayerSurface, an
         return;
     }
     for request in requests {
-        request.apply(layer, anchor);
+        request.apply(layer, anchor, requested);
     }
     layer.commit();
 }

@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use blit::{
     FrameInfo, LogicalPoint, Size, Tree,
@@ -28,6 +31,7 @@ pub(crate) struct Core<A: Application> {
     started_at: Instant,
     ui_scale: f32,
     render_deferred: bool,
+    retry_at: Option<Instant>,
     occluded: bool,
     suspended: bool,
     #[cfg(feature = "layer-shell")]
@@ -53,6 +57,17 @@ pub(crate) enum Wake {
     Idle,
     Redraw,
     Until(Instant),
+}
+
+/// how long to wait before retrying a present that could not complete
+const PRESENT_RETRY: Duration = Duration::from_millis(100);
+
+fn retry_wake(retry_at: Option<Instant>, now: Instant) -> Wake {
+    match retry_at {
+        Some(deadline) if deadline <= now => Wake::Redraw,
+        Some(deadline) => Wake::Until(deadline),
+        None => Wake::Idle,
+    }
 }
 
 impl<A: Application> Core<A> {
@@ -97,6 +112,7 @@ impl<A: Application> Core<A> {
             started_at: Instant::now(),
             ui_scale: 1.0,
             render_deferred: false,
+            retry_at: None,
             occluded: false,
             suspended: false,
             #[cfg(feature = "layer-shell")]
@@ -137,13 +153,16 @@ impl<A: Application> Core<A> {
         self.context.as_mut().graphics.suspend();
         self.suspended = true;
         self.render_deferred = true;
+        self.retry_at = None;
         self.cancel_inputs();
     }
 
+    #[cfg(feature = "layer-shell")]
     pub fn shutdown(&mut self) {
         self.context.as_mut().graphics.shutdown();
         self.suspended = true;
         self.render_deferred = true;
+        self.retry_at = None;
         self.cancel_inputs();
     }
 
@@ -167,6 +186,7 @@ impl<A: Application> Core<A> {
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), RunError> {
         self.context.as_mut().graphics.resize(size)?;
+        self.retry_at = None;
         self.render_deferred = self.occluded || size.width == 0 || size.height == 0;
         if !self.render_deferred {
             self.tree.request_frame();
@@ -184,6 +204,7 @@ impl<A: Application> Core<A> {
         self.occluded = occluded;
         if occluded {
             self.render_deferred = true;
+            self.retry_at = None;
             self.cancel_inputs();
             Ok(())
         } else {
@@ -295,7 +316,7 @@ impl<A: Application> Core<A> {
 
     pub fn next_wake(&self) -> Wake {
         if self.render_deferred {
-            return Wake::Idle;
+            return retry_wake(self.retry_at, Instant::now());
         }
         let now = self.started_at.elapsed();
         if self.tree.has_pending_redraw()
@@ -321,6 +342,7 @@ impl<A: Application> Core<A> {
         let size = self.host.physical_size();
         if self.suspended || self.occluded || size.width == 0 || size.height == 0 {
             self.render_deferred = true;
+            self.retry_at = None;
             return Ok(Flow::Continue);
         }
         let time = self.started_at.elapsed();
@@ -388,9 +410,35 @@ impl<A: Application> Core<A> {
             desktop.profiler.cancel_frame();
         }
         self.render_deferred = !presented;
-        if !presented {
+        if presented {
+            self.retry_at = None;
+        } else {
+            // retry after a delay instead of immediately: a failing surface would otherwise
+            // rebuild and repaint in a tight loop, and an occluded one never recovers
+            self.retry_at = Some(Instant::now() + PRESENT_RETRY);
             self.tree.request_frame();
         }
         Ok(Flow::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Wake, retry_wake};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn retry_wake_waits_for_the_deadline_then_redraws() {
+        let now = Instant::now();
+        assert!(matches!(retry_wake(None, now), Wake::Idle));
+        assert!(matches!(
+            retry_wake(Some(now + Duration::from_millis(50)), now),
+            Wake::Until(deadline) if deadline > now
+        ));
+        assert!(matches!(retry_wake(Some(now), now), Wake::Redraw));
+        assert!(matches!(
+            retry_wake(Some(now - Duration::from_millis(1)), now),
+            Wake::Redraw
+        ));
     }
 }

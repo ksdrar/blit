@@ -172,7 +172,9 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
             Some(State::Active(mut core)) => {
                 if let Err(error) = core.resume() {
                     self.fail(event_loop, error);
+                    return;
                 }
+                self.state = Some(State::Active(core));
                 return;
             }
             None => return,

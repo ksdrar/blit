@@ -85,6 +85,7 @@ pub(super) struct Window<A: LayerApp> {
     pub(super) requested_size: (u32, u32),
     pub(super) anchor: Anchor,
     pub(super) first_configure: bool,
+    pub(super) axis_active: bool,
 }
 
 /// state reached from wayland callbacks and calloop sources
@@ -120,7 +121,6 @@ pub(crate) struct Inner<A: LayerApp> {
     pub(super) keyboard: Option<WlKeyboard>,
     pub(super) touch: Option<WlTouch>,
     pub(super) pointer_position: Option<(f64, f64)>,
-    pub(super) axis_active: bool,
 
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -131,6 +131,24 @@ pub(crate) struct Inner<A: LayerApp> {
     make_context: Box<dyn FnMut(&LayerOutput) -> LayerWindow<A::Context>>,
     multi: bool,
     saw_window: bool,
+}
+
+/// resolves a configure size, preferring the compositor, then the last request,
+/// then the last configured size for axes the compositor leaves to the client
+fn resolve_configure_size(new_size: (u32, u32), requested: (u32, u32), logical: (u32, u32)) -> (u32, u32) {
+    let axis = |configured: u32, requested: u32, logical: u32| {
+        if configured != 0 {
+            configured
+        } else if requested != 0 {
+            requested
+        } else {
+            logical
+        }
+    };
+    (
+        axis(new_size.0, requested.0, logical.0),
+        axis(new_size.1, requested.1, logical.1),
+    )
 }
 
 impl<A: LayerApp> State<A> {
@@ -201,7 +219,6 @@ impl<A: LayerApp> State<A> {
             keyboard: None,
             touch: None,
             pointer_position: None,
-            axis_active: false,
             registry_state: RegistryState::new(&globals),
             seat_state,
             output_state,
@@ -374,10 +391,11 @@ impl<A: LayerApp> Inner<A> {
             viewport,
             fractional_scale_object,
             fractional_scale: None,
-            logical_size: size,
+            logical_size: (0, 0),
             requested_size: size,
             anchor: settings.anchor,
             first_configure: true,
+            axis_active: false,
         });
     }
 
@@ -448,16 +466,7 @@ impl<A: LayerApp> Inner<A> {
         let Some(window) = self.windows[slot].as_mut() else {
             return Ok(());
         };
-        let width = if configure.new_size.0 == 0 {
-            window.requested_size.0
-        } else {
-            configure.new_size.0
-        };
-        let height = if configure.new_size.1 == 0 {
-            window.requested_size.1
-        } else {
-            configure.new_size.1
-        };
+        let (width, height) = resolve_configure_size(configure.new_size, window.requested_size, window.logical_size);
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -565,7 +574,7 @@ impl<A: LayerApp> Inner<A> {
                 continue;
             };
             let control = window.core.as_mut().and_then(Core::layer_control_mut);
-            control::drain(control, &window.layer, &mut window.anchor);
+            control::drain(control, &window.layer, &mut window.anchor, &mut window.requested_size);
             let can_present = window.host.as_ref().is_some_and(|host| host.can_present());
             let redraw = can_present && window.host.as_ref().is_some_and(|host| host.take_redraw());
             if can_present
@@ -874,3 +883,16 @@ delegate_shm!(@<A: LayerApp> Inner<A>);
 delegate_keyboard!(@<A: LayerApp> Inner<A>);
 delegate_pointer!(@<A: LayerApp> Inner<A>);
 delegate_touch!(@<A: LayerApp> Inner<A>);
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_configure_size;
+
+    #[test]
+    fn configure_size_prefers_compositor_then_request_then_logical() {
+        assert_eq!(resolve_configure_size((1920, 32), (0, 40), (800, 30)), (1920, 32));
+        assert_eq!(resolve_configure_size((0, 0), (800, 40), (640, 30)), (800, 40));
+        assert_eq!(resolve_configure_size((0, 0), (0, 40), (640, 30)), (640, 40));
+        assert_eq!(resolve_configure_size((0, 0), (0, 0), (0, 0)), (0, 0));
+    }
+}

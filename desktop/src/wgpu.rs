@@ -402,6 +402,7 @@ impl GraphicsBackend for Backend {
 
     fn render(&mut self, profiler: &mut FrameProfiler, started_at: Instant) -> Result<bool, GraphicsError> {
         let trace = cfg!(layer_trace);
+        #[cfg(feature = "layer-shell")]
         let self_ptr = self as *const _;
         #[cfg(feature = "layer-shell")]
         let (layer_slot, layer_output) = (self.layer_slot, self.layer_output.clone());
@@ -426,7 +427,6 @@ impl GraphicsBackend for Backend {
                         #[cfg(feature = "layer-shell")]
                         eprintln!("[layer-trace] wgpu {self_ptr:p} render slot={layer_slot:?}: Timeout");
                     }
-                    active.host.request_redraw();
                     return Ok(false);
                 }
                 CurrentSurfaceTexture::Occluded => {
@@ -475,7 +475,6 @@ impl GraphicsBackend for Backend {
                         #[cfg(feature = "layer-shell")]
                         eprintln!("[layer-trace] wgpu {self_ptr:p} render slot={layer_slot:?}: retry exhausted");
                     }
-                    active.host.request_redraw();
                     return Ok(false);
                 }
                 CurrentSurfaceTexture::Validation => {

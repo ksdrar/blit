@@ -33,6 +33,18 @@ fn button(code: u32) -> MouseButton {
     }
 }
 
+fn scroll_phase(stop: bool, active: &mut bool) -> ScrollPhase {
+    if stop {
+        *active = false;
+        ScrollPhase::Ended
+    } else if *active {
+        ScrollPhase::Moved
+    } else {
+        *active = true;
+        ScrollPhase::Started
+    }
+}
+
 fn key(keysym: Keysym) -> Option<Key> {
     match keysym {
         Keysym::space => Some(Key::Character(' ')),
@@ -215,7 +227,6 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
         _: &wl_pointer::WlPointer,
         events: &[smithay_client_toolkit::seat::pointer::PointerEvent],
     ) {
-        let started_axis = !self.axis_active;
         for event in events {
             let Some(slot) = self.surface_slots.get(&event.surface.id()).copied() else {
                 continue;
@@ -248,7 +259,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                 }
                 PointerEventKind::Leave { .. } => {
                     self.pointer_position = None;
-                    self.axis_active = false;
+                    window.axis_active = false;
                     if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseLeave);
                     }
@@ -290,15 +301,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                         && horizontal.discrete == 0
                         && vertical.value120 == 0
                         && vertical.discrete == 0;
-                    let phase = if horizontal.stop || vertical.stop {
-                        self.axis_active = false;
-                        ScrollPhase::Ended
-                    } else if started_axis {
-                        self.axis_active = true;
-                        ScrollPhase::Started
-                    } else {
-                        ScrollPhase::Moved
-                    };
+                    let phase = scroll_phase(horizontal.stop || vertical.stop, &mut window.axis_active);
                     if let Some(core) = &mut window.core {
                         core.push_input(Input::Scroll {
                             position,
@@ -368,5 +371,27 @@ impl<A: LayerApp> TouchHandler for Inner<A> {
         }
         self.touch_slots.clear();
         self.touch_positions.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scroll_phase;
+    use blit::input::ScrollPhase;
+
+    #[test]
+    fn scroll_phase_starts_moves_and_ends() {
+        let mut active = false;
+        assert_eq!(scroll_phase(false, &mut active), ScrollPhase::Started);
+        assert_eq!(scroll_phase(false, &mut active), ScrollPhase::Moved);
+        assert_eq!(scroll_phase(true, &mut active), ScrollPhase::Ended);
+        assert_eq!(scroll_phase(false, &mut active), ScrollPhase::Started);
+    }
+
+    #[test]
+    fn stop_without_a_start_does_not_activate() {
+        let mut active = false;
+        assert_eq!(scroll_phase(true, &mut active), ScrollPhase::Ended);
+        assert!(!active);
     }
 }
