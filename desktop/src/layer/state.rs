@@ -145,6 +145,13 @@ pub(crate) struct Inner<A: LayerApp> {
     next_generation: u64,
 }
 
+/// the wl_surface buffer scale: 1 when a viewport applies a fractional scale, otherwise the
+/// integer output scale (never 0, which is a protocol error)
+fn buffer_scale(scale: i32, fractional: bool, has_viewport: bool) -> i32 {
+    let scale = scale.max(1);
+    if fractional && has_viewport { 1 } else { scale }
+}
+
 /// the shorter of the next app deadline and the caller's timeout; `None` means no limit
 fn wait_time(wake: Option<Duration>, timeout: Option<Duration>) -> Option<Duration> {
     match (wake, timeout) {
@@ -589,12 +596,12 @@ impl<A: LayerApp> Inner<A> {
             viewport.set_destination(width as i32, height as i32);
         }
         let surface = window.layer.wl_surface();
-        if surface.version() >= 6 {
-            surface.set_buffer_scale(if window.fractional_scale.is_some() {
-                1
-            } else {
-                window.scale
-            });
+        if surface.version() >= 3 {
+            surface.set_buffer_scale(buffer_scale(
+                window.scale,
+                window.fractional_scale.is_some(),
+                window.viewport.is_some(),
+            ));
         }
         if let Some(host) = &window.host {
             host.set_size(size);
@@ -654,12 +661,12 @@ impl<A: LayerApp> Inner<A> {
             viewport.set_destination(width as i32, height as i32);
         }
         let surface = window.layer.wl_surface();
-        if surface.version() >= 6 {
-            surface.set_buffer_scale(if window.fractional_scale.is_some() {
-                1
-            } else {
-                window.scale
-            });
+        if surface.version() >= 3 {
+            surface.set_buffer_scale(buffer_scale(
+                window.scale,
+                window.fractional_scale.is_some(),
+                window.viewport.is_some(),
+            ));
         }
         if let Some(host) = &window.host {
             host.set_scale(scale);
@@ -992,7 +999,7 @@ delegate_touch!(@<A: LayerApp> Inner<A>);
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputSelector, resolve_configure_size, selector_matches, wait_time};
+    use super::{OutputSelector, buffer_scale, resolve_configure_size, selector_matches, wait_time};
     use std::time::Duration;
 
     #[test]
@@ -1013,6 +1020,14 @@ mod tests {
         assert_eq!(wait_time(None, Some(short)), Some(short));
         assert_eq!(wait_time(None, None), None);
         assert_eq!(wait_time(Some(Duration::ZERO), Some(long)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn buffer_scale_uses_one_only_with_a_fractional_viewport() {
+        assert_eq!(buffer_scale(2, true, true), 1);
+        assert_eq!(buffer_scale(2, true, false), 2);
+        assert_eq!(buffer_scale(2, false, true), 2);
+        assert_eq!(buffer_scale(0, false, false), 1);
     }
 
     #[test]
