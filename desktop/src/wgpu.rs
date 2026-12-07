@@ -603,8 +603,8 @@ fn choose_format(
     if formats.contains(&linear) {
         return Ok(linear);
     }
-    if default.is_srgb()
-        && let Some(format) = formats.iter().copied().find(|format| !format.is_srgb())
+    if default.has_srgb_suffix()
+        && let Some(format) = formats.iter().copied().find(|format| !format.has_srgb_suffix())
     {
         return Ok(format);
     }
@@ -614,7 +614,7 @@ fn choose_format(
     formats
         .iter()
         .copied()
-        .find(|format| !format.is_srgb())
+        .find(|format| !format.has_srgb_suffix())
         .or_else(|| formats.first().copied())
         .ok_or_else(|| IoError::other("GPU surface has no supported format"))
 }

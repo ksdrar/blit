@@ -53,6 +53,7 @@ fn renders_primitives_and_rebuilds_frames() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut fonts = FontContext {
         collection: Collection::new(CollectionOptions {
@@ -280,7 +281,7 @@ fn renders_primitives_and_rebuilds_frames() {
     });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(Duration::from_secs(30)),
         })
         .unwrap();
@@ -409,6 +410,7 @@ fn profiles_gpu_pass_timestamps() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let text = Box::new(blit_text_parley::Backend::default());
     let mut renderer = Renderer::new(
