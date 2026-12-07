@@ -27,7 +27,7 @@ pollster = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-clipboard = "0.7.3"
-smithay-client-toolkit = { version = "0.20", optional = true }
+smithay-client-toolkit = { version = "0.21.1", optional = true }
 wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
 softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen"], optional = true }
 wgpu = { workspace = true, features = ["std", "vulkan"], optional = true }

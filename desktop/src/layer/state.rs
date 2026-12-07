@@ -27,16 +27,15 @@ use smithay_client_toolkit::reexports::{
     },
 };
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
-    delegate_seat, delegate_shm, delegate_touch,
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData},
+    delegate_registry,
     globals::GlobalData,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::KeyEvent,
-        pointer::{PointerData, ThemedPointer},
+        pointer::ThemedPointer,
     },
     shell::{
         WaylandSurface,
@@ -128,7 +127,7 @@ pub(crate) struct Inner<A: LayerApp> {
     pub(super) touch_positions: HashMap<i32, (f64, f64)>,
     pub(super) fractional_slots: HashMap<ObjectId, usize>,
 
-    pub(super) pointer: Option<ThemedPointer<PointerData>>,
+    pub(super) pointer: Option<ThemedPointer>,
     pub(super) keyboard: Option<WlKeyboard>,
     pub(super) touch: Option<WlTouch>,
     pub(super) pointer_position: Option<(f64, f64)>,
@@ -663,7 +662,7 @@ impl<A: LayerApp> Inner<A> {
             let frame_surface = surface.clone();
             let frame_qh = self.qh.clone();
             let request_frame: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                frame_surface.frame(&frame_qh, frame_surface.clone());
+                frame_surface.frame(&frame_qh, FrameCallbackData(frame_surface.clone()));
             });
             let host = Arc::new(LayerHost::new(
                 self.conn.clone(),
@@ -938,7 +937,7 @@ impl<A: LayerApp> SeatHandler for Inner<A> {
                 }
             }
             Capability::Pointer if self.pointer.is_none() => {
-                let pointer = self.seat_state.get_pointer_with_theme(
+                let pointer: Result<ThemedPointer, _> = self.seat_state.get_pointer_with_theme::<_, ()>(
                     qh,
                     &seat,
                     self.shm.wl_shm(),
@@ -1054,15 +1053,8 @@ impl<A: LayerApp> ShmHandler for Inner<A> {
     }
 }
 
-delegate_compositor!(@<A: LayerApp> Inner<A>);
-delegate_output!(@<A: LayerApp> Inner<A>);
-delegate_layer!(@<A: LayerApp> Inner<A>);
-delegate_seat!(@<A: LayerApp> Inner<A>);
 delegate_registry!(@<A: LayerApp> Inner<A>);
-delegate_shm!(@<A: LayerApp> Inner<A>);
-delegate_keyboard!(@<A: LayerApp> Inner<A>);
-delegate_pointer!(@<A: LayerApp> Inner<A>);
-delegate_touch!(@<A: LayerApp> Inner<A>);
+smithay_client_toolkit::delegate_dispatch2!(@<A: LayerApp> Inner<A>);
 
 #[cfg(test)]
 mod tests {
