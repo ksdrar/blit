@@ -5,7 +5,24 @@ use smithay_client_toolkit::{
 
 use crate::RunError;
 
-use super::{Anchor, KeyboardInteractivity, Layer, Margin, size_error};
+use super::{Anchor, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin, size_error};
+
+fn sctk_layer(layer: Layer) -> SctkLayer {
+    match layer {
+        Layer::Background => SctkLayer::Background,
+        Layer::Bottom => SctkLayer::Bottom,
+        Layer::Top => SctkLayer::Top,
+        Layer::Overlay => SctkLayer::Overlay,
+    }
+}
+
+fn sctk_keyboard(keyboard: KeyboardInteractivity) -> SctkKeyboard {
+    match keyboard {
+        KeyboardInteractivity::None => SctkKeyboard::None,
+        KeyboardInteractivity::OnDemand => SctkKeyboard::OnDemand,
+        KeyboardInteractivity::Exclusive => SctkKeyboard::Exclusive,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Request {
@@ -17,45 +34,143 @@ pub(crate) enum Request {
     SetKeyboardInteractivity(KeyboardInteractivity),
 }
 
+/// the mutable layer settings owned by a window
+///
+/// the layer surface may be detached while a window is hidden, so this is the source of truth
+/// and is re-applied whenever a surface is created again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SurfaceState {
+    pub anchor: Anchor,
+    pub requested: (u32, u32),
+    pub margin: Margin,
+    pub exclusive_zone: i32,
+    pub layer: Layer,
+    pub keyboard: KeyboardInteractivity,
+    pub visible: bool,
+}
+
+impl SurfaceState {
+    pub(crate) fn new(settings: &LayerSettings) -> Self {
+        Self {
+            anchor: settings.anchor,
+            requested: settings.size,
+            margin: settings.margin,
+            exclusive_zone: settings.exclusive_zone,
+            layer: settings.layer,
+            keyboard: settings.keyboard,
+            visible: true,
+        }
+    }
+
+    /// applies every stored setting to a freshly created layer surface
+    pub(crate) fn apply(&self, layer: &LayerSurface) {
+        layer.set_anchor(SctkAnchor::from_bits_truncate(self.anchor.bits()));
+        layer.set_size(self.requested.0, self.requested.1);
+        layer.set_margin(self.margin.top, self.margin.right, self.margin.bottom, self.margin.left);
+        layer.set_exclusive_zone(self.exclusive_zone);
+        layer.set_layer(sctk_layer(self.layer));
+        layer.set_keyboard_interactivity(sctk_keyboard(self.keyboard));
+    }
+
+    /// merges overrides into the stored state, validating the resulting size
+    pub(crate) fn apply_overrides(&mut self, overrides: LayerOverrides, output: Option<&str>) -> Result<(), RunError> {
+        if let Some((width, height)) = overrides.size {
+            if let Some(message) = size_error((width, height), self.anchor, output) {
+                return Err(RunError::InvalidLayerConfig(message));
+            }
+            self.requested = (width, height);
+        }
+        if let Some(margin) = overrides.margin {
+            self.margin = margin;
+        }
+        Ok(())
+    }
+}
+
 impl Request {
     fn apply(
         self,
-        layer: &LayerSurface,
-        anchor: &mut Anchor,
-        requested: &mut (u32, u32),
+        state: &mut SurfaceState,
+        layer: Option<&LayerSurface>,
         output: Option<&str>,
     ) -> Result<(), RunError> {
         match self {
             Self::SetSize(width, height) => {
-                if let Some(message) = size_error((width, height), *anchor, output) {
+                if let Some(message) = size_error((width, height), state.anchor, output) {
                     return Err(RunError::InvalidLayerConfig(message));
                 }
-                layer.set_size(width, height);
-                *requested = (width, height);
+                state.requested = (width, height);
+                if let Some(layer) = layer {
+                    layer.set_size(width, height);
+                }
             }
             Self::SetAnchor(next) => {
-                if let Some(message) = size_error(*requested, next, output) {
+                if let Some(message) = size_error(state.requested, next, output) {
                     return Err(RunError::InvalidLayerConfig(message));
                 }
-                *anchor = next;
-                layer.set_anchor(SctkAnchor::from_bits_truncate(next.bits()));
+                state.anchor = next;
+                if let Some(layer) = layer {
+                    layer.set_anchor(SctkAnchor::from_bits_truncate(next.bits()));
+                }
             }
-            Self::SetMargin(margin) => layer.set_margin(margin.top, margin.right, margin.bottom, margin.left),
-            Self::SetExclusiveZone(zone) => layer.set_exclusive_zone(zone),
-            Self::SetLayer(layer_kind) => layer.set_layer(match layer_kind {
-                Layer::Background => SctkLayer::Background,
-                Layer::Bottom => SctkLayer::Bottom,
-                Layer::Top => SctkLayer::Top,
-                Layer::Overlay => SctkLayer::Overlay,
-            }),
-            Self::SetKeyboardInteractivity(keyboard) => layer.set_keyboard_interactivity(match keyboard {
-                KeyboardInteractivity::None => SctkKeyboard::None,
-                KeyboardInteractivity::OnDemand => SctkKeyboard::OnDemand,
-                KeyboardInteractivity::Exclusive => SctkKeyboard::Exclusive,
-            }),
+            Self::SetMargin(margin) => {
+                state.margin = margin;
+                if let Some(layer) = layer {
+                    layer.set_margin(margin.top, margin.right, margin.bottom, margin.left);
+                }
+            }
+            Self::SetExclusiveZone(zone) => {
+                state.exclusive_zone = zone;
+                if let Some(layer) = layer {
+                    layer.set_exclusive_zone(zone);
+                }
+            }
+            Self::SetLayer(kind) => {
+                state.layer = kind;
+                if let Some(layer) = layer {
+                    layer.set_layer(sctk_layer(kind));
+                }
+            }
+            Self::SetKeyboardInteractivity(keyboard) => {
+                state.keyboard = keyboard;
+                if let Some(layer) = layer {
+                    layer.set_keyboard_interactivity(sctk_keyboard(keyboard));
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// size and margin overrides applied when a hidden window is shown again
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LayerOverrides {
+    pub size: Option<(u32, u32)>,
+    pub margin: Option<Margin>,
+}
+
+impl LayerOverrides {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn size(mut self, width: u32, height: u32) -> Self {
+        self.size = Some((width, height));
+        self
+    }
+
+    pub fn margin(mut self, margin: Margin) -> Self {
+        self.margin = Some(margin);
+        self
+    }
+}
+
+pub(crate) type ShowWith = Box<dyn FnOnce(&LayerOutput) -> LayerOverrides>;
+
+/// a pending visibility change
+pub(crate) enum Visibility {
+    Hide,
+    Show(Option<ShowWith>),
 }
 
 /// queues runtime changes to a layer surface
@@ -64,6 +179,8 @@ impl Request {
 #[derive(Default)]
 pub struct LayerControl {
     requests: Vec<Request>,
+    visibility: Option<Visibility>,
+    output: Option<LayerOutput>,
 }
 
 impl LayerControl {
@@ -91,29 +208,171 @@ impl LayerControl {
         self.requests.push(Request::SetKeyboardInteractivity(keyboard));
     }
 
-    pub(super) fn take_requests(&mut self) -> Vec<Request> {
-        std::mem::take(&mut self.requests)
+    /// hides or shows the layer window
+    pub fn set_visible(&mut self, visible: bool) {
+        if visible {
+            self.show();
+        } else {
+            self.hide();
+        }
+    }
+
+    /// hides the layer window, releasing its surface and exclusive zone
+    pub fn hide(&mut self) {
+        self.visibility = Some(Visibility::Hide);
+    }
+
+    /// shows the layer window again
+    ///
+    /// does nothing when the window is already visible
+    pub fn show(&mut self) {
+        self.visibility = Some(Visibility::Show(None));
+    }
+
+    /// shows the layer window with size or margin overrides
+    ///
+    /// `show_with` receives the output the window is shown on. The overrides are written into
+    /// the window's stored layer state and persist until changed. Does nothing when the window
+    /// is already visible.
+    pub fn show_with<F>(&mut self, overrides: F)
+    where
+        F: FnOnce(&LayerOutput) -> LayerOverrides + 'static,
+    {
+        self.visibility = Some(Visibility::Show(Some(Box::new(overrides))));
+    }
+
+    /// the output the layer window is on, when known
+    ///
+    /// the driver keeps this current as the compositor assigns outputs. For
+    /// [`OutputSelector::Default`](super::OutputSelector::Default) it is the compositor's
+    /// current default output once the surface has been mapped.
+    pub fn output(&self) -> Option<&LayerOutput> {
+        self.output.as_ref()
+    }
+
+    pub(crate) fn take(&mut self) -> (Vec<Request>, Option<Visibility>) {
+        (std::mem::take(&mut self.requests), self.visibility.take())
     }
 }
 
 /// applies queued requests and commits the surface once
 pub(crate) fn drain(
     control: Option<&mut LayerControl>,
-    layer: &LayerSurface,
-    anchor: &mut Anchor,
-    requested: &mut (u32, u32),
-    output: Option<&str>,
-) -> Result<(), RunError> {
+    layer: Option<&LayerSurface>,
+    state: &mut SurfaceState,
+    output: Option<&LayerOutput>,
+) -> Result<Option<Visibility>, RunError> {
     let Some(control) = control else {
-        return Ok(());
+        return Ok(None);
     };
-    let requests = control.take_requests();
-    if requests.is_empty() {
-        return Ok(());
-    }
+    control.output = output.cloned();
+    let output_name = output.and_then(|output| output.name.as_deref());
+    let (requests, visibility) = control.take();
+    let had_requests = !requests.is_empty();
     for request in requests {
-        request.apply(layer, anchor, requested, output)?;
+        request.apply(state, layer, output_name)?;
     }
-    layer.commit();
-    Ok(())
+    if had_requests && let Some(layer) = layer {
+        layer.commit();
+    }
+    Ok(visibility)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LayerControl, LayerOverrides, SurfaceState, Visibility, drain};
+    use crate::layer::{Anchor, KeyboardInteractivity, Layer, LayerOutput, Margin};
+
+    fn state() -> SurfaceState {
+        SurfaceState {
+            anchor: Anchor::TOP | Anchor::LEFT,
+            requested: (100, 20),
+            margin: Margin::default(),
+            exclusive_zone: 20,
+            layer: Layer::Top,
+            keyboard: KeyboardInteractivity::None,
+            visible: true,
+        }
+    }
+
+    fn output() -> LayerOutput {
+        LayerOutput {
+            name: Some("eDP-1".into()),
+            description: String::new(),
+            physical_size: (1920, 1080),
+            logical_size: Some((1920, 1080)),
+            scale: 1,
+        }
+    }
+
+    #[test]
+    fn overrides_update_and_persist_in_the_surface_state() {
+        let mut state = state();
+        let margin = Margin {
+            top: 1,
+            right: 2,
+            bottom: 3,
+            left: 4,
+        };
+        state
+            .apply_overrides(LayerOverrides::new().size(200, 30).margin(margin), None)
+            .unwrap();
+        assert_eq!(state.requested, (200, 30));
+        assert_eq!(state.margin, margin);
+
+        // a later override only changes what it names
+        state.apply_overrides(LayerOverrides::new().size(50, 5), None).unwrap();
+        assert_eq!(state.requested, (50, 5));
+        assert_eq!(state.margin, margin);
+    }
+
+    #[test]
+    fn overrides_reject_an_invalid_size_for_the_anchor() {
+        let mut state = state();
+        let error = state.apply_overrides(LayerOverrides::new().size(0, 10), None);
+        assert!(error.is_err());
+        assert_eq!(state.requested, (100, 20));
+    }
+
+    #[test]
+    fn the_last_visibility_request_wins() {
+        let mut control = LayerControl::default();
+        control.hide();
+        control.show();
+        let (_, visibility) = control.take();
+        assert!(matches!(visibility, Some(Visibility::Show(None))));
+
+        control.show();
+        control.hide();
+        let (_, visibility) = control.take();
+        assert!(matches!(visibility, Some(Visibility::Hide)));
+        assert!(control.take().1.is_none());
+    }
+
+    #[test]
+    fn drain_records_the_current_output() {
+        let mut control = LayerControl::default();
+        let mut state = state();
+        let output = output();
+        let visibility = drain(Some(&mut control), None, &mut state, Some(&output)).unwrap();
+        assert!(visibility.is_none());
+        assert_eq!(control.output(), Some(&output));
+        drain(Some(&mut control), None, &mut state, None).unwrap();
+        assert!(control.output().is_none());
+    }
+
+    #[test]
+    fn show_with_keeps_the_closure_until_it_is_taken() {
+        let mut control = LayerControl::default();
+        control.show_with(|output| {
+            assert_eq!(output.name.as_deref(), Some("eDP-1"));
+            LayerOverrides::new().size(320, 40)
+        });
+        let (_, visibility) = control.take();
+        let Some(Visibility::Show(Some(show))) = visibility else {
+            panic!("expected show_with");
+        };
+        let overrides = show(&output());
+        assert_eq!(overrides.size, Some((320, 40)));
+    }
 }

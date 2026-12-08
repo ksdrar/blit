@@ -2,7 +2,10 @@
 mod common;
 
 use blit_desktop::{
-    layer::{Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerConfig, Margin, OutputSelector, run_layer},
+    layer::{
+        Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerConfig, LayerOutput, LayerWindow, Margin,
+        OutputSelector, run_layer,
+    },
     wgpu::{self, AlphaPreference},
 };
 use blit_gui::color::Color;
@@ -14,8 +17,8 @@ fn main() {
         ..wgpu::Config::default()
     };
     let graphics = wgpu::Backend::new(text_backend(), config).alpha(AlphaPreference::PreMultiplied);
-    run_layer::<App>(LayerConfig {
-        context: DesktopContext::new(graphics),
+    run_layer::<App, _>(LayerConfig {
+        make_context: |_output: &LayerOutput| LayerWindow::new(DesktopContext::new(graphics)),
         namespace: "blit-desktop-layer".into(),
         // full-screen overlay, like the overlay mode of layer-demo
         layer: Layer::Overlay,

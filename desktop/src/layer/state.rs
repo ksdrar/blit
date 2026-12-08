@@ -32,25 +32,17 @@ use smithay_client_toolkit::{
     globals::GlobalData,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
-    seat::{
-        Capability, SeatHandler, SeatState,
-        keyboard::KeyEvent,
-        pointer::ThemedPointer,
-    },
+    seat::{Capability, SeatHandler, SeatState, keyboard::KeyEvent, pointer::ThemedPointer},
     shell::{
         WaylandSurface,
-        wlr_layer::{
-            Anchor as SctkAnchor, KeyboardInteractivity as SctkKeyboard, Layer as SctkLayer, LayerShell,
-            LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
-        },
+        wlr_layer::{Layer as SctkLayer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
     },
     shm::{Shm, ShmHandler},
 };
 use winit::dpi::PhysicalSize;
 
 use super::{
-    Anchor, KeyboardInteractivity, Layer, LayerApp, LayerOutput, LayerSettings, LayerWindow, OutputSelector, control,
-    host::LayerHost, validate_size,
+    Layer, LayerApp, LayerOutput, LayerSettings, LayerWindow, OutputSelector, control, host::LayerHost, validate_size,
 };
 use crate::{
     EventLoopProxy, GraphicsBackend, RunError, SurfaceHost,
@@ -66,9 +58,11 @@ pub(crate) struct State<A: LayerApp> {
 
 /// one layer surface and its blit application
 pub(super) struct Window<A: LayerApp> {
-    pub(super) layer: LayerSurface,
+    // none while the window is hidden and its surface has been released
+    pub(super) layer: Option<LayerSurface>,
     pub(super) output: Option<wl_output::WlOutput>,
     pub(super) output_name: Option<String>,
+    pub(super) output_info: LayerOutput,
     pub(super) host: Option<Arc<LayerHost>>,
     pub(super) core: Option<Core<A>>,
     pub(super) stages: Stages,
@@ -82,8 +76,12 @@ pub(super) struct Window<A: LayerApp> {
     pub(super) fractional_scale_object: Option<WpFractionalScaleV1>,
     pub(super) fractional_scale: Option<f32>,
     pub(super) logical_size: (u32, u32),
-    pub(super) requested_size: (u32, u32),
-    pub(super) anchor: Anchor,
+    // the layer settings survive a hide/show and are re-applied to a new surface
+    pub(super) surface: control::SurfaceState,
+    // runs once when a hidden window is shown again
+    pub(super) pending_show: Option<control::ShowWith>,
+    // a size chosen by an override that must win over the compositor's stale configure
+    pub(super) pending_size: Option<(u32, u32)>,
     pub(super) first_configure: bool,
     pub(super) axis_active: bool,
     // identifies this window instance while its slot may be reused
@@ -140,6 +138,8 @@ pub(crate) struct Inner<A: LayerApp> {
     settings: LayerSettings,
     selector: OutputSelector,
     contexts: ContextSource<A::Context>,
+    // the single-window context factory, kept until the output is known
+    pending_factory: Option<Box<dyn FnOnce(&LayerOutput) -> LayerWindow<A::Context>>>,
     // recycled single-window contexts, reused when a reconnected output creates a window again
     spare_contexts: Vec<A::Context>,
     multi: bool,
@@ -192,7 +192,12 @@ fn resolve_configure_size(new_size: (u32, u32), requested: (u32, u32), logical: 
 }
 
 impl<A: LayerApp> State<A> {
-    pub fn new(settings: LayerSettings, contexts: ContextSource<A::Context>, multi: bool) -> Result<Self, RunError> {
+    pub fn new(
+        settings: LayerSettings,
+        contexts: ContextSource<A::Context>,
+        multi: bool,
+        pending_factory: Option<Box<dyn FnOnce(&LayerOutput) -> LayerWindow<A::Context>>>,
+    ) -> Result<Self, RunError> {
         let conn = Connection::connect_to_env().map_err(|error| RunError::Wayland(error.to_string()))?;
         let (globals, event_queue) =
             registry_queue_init(&conn).map_err(|error| RunError::Wayland(error.to_string()))?;
@@ -263,6 +268,7 @@ impl<A: LayerApp> State<A> {
             settings,
             selector,
             contexts,
+            pending_factory,
             spare_contexts: Vec::new(),
             multi,
             outputs_checked: false,
@@ -386,21 +392,25 @@ impl<A: LayerApp> Inner<A> {
         if cfg!(layer_trace) {
             eprintln!("[layer-trace] create_window output={:?}", layer_output.name);
         }
+        let settings = self.settings.clone();
         let LayerWindow {
             mut context,
             size: size_override,
+            margin: margin_override,
         } = match &mut self.contexts {
             ContextSource::Single(context) => {
-                let Some(context) = context.take().or_else(|| self.spare_contexts.pop()) else {
+                if let Some(context) = context.take().or_else(|| self.spare_contexts.pop()) {
+                    LayerWindow::new(context)
+                } else if let Some(factory) = self.pending_factory.take() {
+                    // the output is only known here for an explicit selector; Default gets a
+                    // fallback until wl_surface.enter reports the compositor's choice after mapping
+                    factory(&layer_output)
+                } else {
                     return;
-                };
-                LayerWindow::new(context)
+                }
             }
             ContextSource::Multi(factory) => factory(&layer_output),
         };
-        let settings = self.settings.clone();
-        let size = size_override.unwrap_or(settings.size);
-        validate_size(size, settings.anchor, layer_output.name.as_deref());
         let stages = {
             let desktop = context.as_mut();
             let stages = Stages {
@@ -411,6 +421,14 @@ impl<A: LayerApp> Inner<A> {
             desktop.graphics.register_profiler(&mut desktop.profiler);
             stages
         };
+        let size = size_override.unwrap_or(settings.size);
+        validate_size(size, settings.anchor, layer_output.name.as_deref());
+
+        let mut surface_state = control::SurfaceState::new(&settings);
+        surface_state.requested = size;
+        if let Some(margin) = margin_override {
+            surface_state.margin = margin;
+        }
 
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
@@ -425,20 +443,7 @@ impl<A: LayerApp> Inner<A> {
             Some(settings.namespace.clone()),
             output.as_ref(),
         );
-        layer.set_anchor(SctkAnchor::from_bits_truncate(settings.anchor.bits()));
-        layer.set_size(size.0, size.1);
-        layer.set_exclusive_zone(settings.exclusive_zone);
-        layer.set_margin(
-            settings.margin.top,
-            settings.margin.right,
-            settings.margin.bottom,
-            settings.margin.left,
-        );
-        layer.set_keyboard_interactivity(match settings.keyboard {
-            KeyboardInteractivity::None => SctkKeyboard::None,
-            KeyboardInteractivity::OnDemand => SctkKeyboard::OnDemand,
-            KeyboardInteractivity::Exclusive => SctkKeyboard::Exclusive,
-        });
+        surface_state.apply(&layer);
         layer.commit();
 
         let scale = layer_output.scale;
@@ -466,9 +471,10 @@ impl<A: LayerApp> Inner<A> {
             self.fractional_slots.insert(scale_object.id(), slot);
         }
         self.windows[slot] = Some(Window {
-            layer,
+            layer: Some(layer),
             output,
             output_name: layer_output.name.clone(),
+            output_info: layer_output,
             host: None,
             core: None,
             stages,
@@ -486,8 +492,9 @@ impl<A: LayerApp> Inner<A> {
             fractional_scale_object,
             fractional_scale: None,
             logical_size: (0, 0),
-            requested_size: size,
-            anchor: settings.anchor,
+            surface: surface_state,
+            pending_show: None,
+            pending_size: None,
             first_configure: true,
             axis_active: false,
             generation,
@@ -507,10 +514,10 @@ impl<A: LayerApp> Inner<A> {
         };
         if trace {
             eprintln!(
-                "[layer-trace] close_window slot={slot} core={} host={} layer={}",
+                "[layer-trace] close_window slot={slot} core={} host={} layer={:?}",
                 window.core.is_some(),
                 window.host.is_some(),
-                window.layer.wl_surface().id()
+                window.layer.as_ref().map(|layer| layer.wl_surface().id())
             );
         }
         // a single-window session keeps its context so a reconnected output can create a window
@@ -541,7 +548,9 @@ impl<A: LayerApp> Inner<A> {
         if trace {
             eprintln!("[layer-trace] close_window slot={slot} surface released");
         }
-        self.surface_slots.remove(&window.layer.wl_surface().id());
+        if let Some(layer) = &window.layer {
+            self.surface_slots.remove(&layer.wl_surface().id());
+        }
         if let Some(output) = &window.output {
             self.output_slots.remove(&output.id());
         }
@@ -630,7 +639,19 @@ impl<A: LayerApp> Inner<A> {
         let Some(window) = self.windows[slot].as_mut() else {
             return Ok(());
         };
-        let (width, height) = resolve_configure_size(configure.new_size, window.requested_size, window.logical_size);
+        if window.layer.is_none() {
+            return Ok(());
+        }
+        if window.first_configure {
+            return self.finish_first_configure(slot, configure.new_size);
+        }
+        let Some(window) = self.windows[slot].as_mut() else {
+            return Ok(());
+        };
+        let Some(layer) = window.layer.as_ref() else {
+            return Ok(());
+        };
+        let (width, height) = resolve_configure_size(configure.new_size, window.surface.requested, window.logical_size);
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -646,7 +667,7 @@ impl<A: LayerApp> Inner<A> {
         if let Some(viewport) = &window.viewport {
             viewport.set_destination(width as i32, height as i32);
         }
-        let surface = window.layer.wl_surface();
+        let surface = layer.wl_surface();
         if surface.version() >= 3 {
             surface.set_buffer_scale(buffer_scale(
                 window.scale,
@@ -657,22 +678,101 @@ impl<A: LayerApp> Inner<A> {
         if let Some(host) = &window.host {
             host.set_size(size);
         }
-        if window.first_configure {
-            window.first_configure = false;
-            let frame_surface = surface.clone();
-            let frame_qh = self.qh.clone();
-            let request_frame: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                frame_surface.frame(&frame_qh, FrameCallbackData(frame_surface.clone()));
-            });
-            let host = Arc::new(LayerHost::new(
-                self.conn.clone(),
-                surface.clone(),
-                self.ping.clone(),
-                request_frame,
+        if let Some(core) = &mut window.core {
+            core.resize(size)?;
+        }
+        Ok(())
+    }
+
+    fn finish_first_configure(&mut self, slot: usize, new_size: (u32, u32)) -> Result<(), RunError> {
+        let Some(window) = self.windows[slot].as_mut() else {
+            return Ok(());
+        };
+        let Some(layer) = window.layer.as_ref() else {
+            return Ok(());
+        };
+        let mut override_size = window.pending_size.take();
+        if let Some(show) = window.pending_show.take() {
+            // wl_surface.enter normally arrives before configure; fall back to the first
+            // output when it has not, and update it when enter arrives later
+            let info = if window.output_info.name.is_some() {
+                window.output_info.clone()
+            } else {
+                self.output_state
+                    .outputs()
+                    .next()
+                    .and_then(|output| self.output_state.info(&output))
+                    .map(LayerOutput::from_info)
+                    .unwrap_or_else(LayerOutput::fallback)
+            };
+            let overrides = show(&info);
+            window.surface.apply_overrides(overrides, info.name.as_deref())?;
+            if let Some(size) = overrides.size {
+                override_size = Some(size);
+            }
+            if let Some((width, height)) = overrides.size {
+                layer.set_size(width, height);
+            }
+            if let Some(margin) = overrides.margin {
+                layer.set_margin(margin.top, margin.right, margin.bottom, margin.left);
+            }
+            if overrides.size.is_some() || overrides.margin.is_some() {
+                layer.commit();
+            }
+        }
+        // an override wins on the axes it names; zero axes keep the compositor's value
+        let base = resolve_configure_size(new_size, window.surface.requested, window.logical_size);
+        let size = match override_size {
+            Some(override_size) => (
+                if override_size.0 != 0 { override_size.0 } else { base.0 },
+                if override_size.1 != 0 { override_size.1 } else { base.1 },
+            ),
+            None => base,
+        };
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if std::env::var_os("BLIT_LAYER_LOG_SIZE").is_some() {
+            eprintln!("configured {width}x{height}");
+        }
+        window.logical_size = (width, height);
+        let scale = window.fractional_scale.unwrap_or(window.scale.max(1) as f32);
+        let size = PhysicalSize::new(
+            (width as f32 * scale).round() as u32,
+            (height as f32 * scale).round() as u32,
+        );
+        if let Some(viewport) = &window.viewport {
+            viewport.set_destination(width as i32, height as i32);
+        }
+        let surface = layer.wl_surface();
+        if surface.version() >= 3 {
+            surface.set_buffer_scale(buffer_scale(
+                window.scale,
+                window.fractional_scale.is_some(),
+                window.viewport.is_some(),
             ));
-            host.set_size(size);
-            host.set_scale(scale);
-            window.host = Some(host.clone());
+        }
+        window.first_configure = false;
+        let frame_surface = surface.clone();
+        let frame_qh = self.qh.clone();
+        let request_frame: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            frame_surface.frame(&frame_qh, FrameCallbackData(frame_surface.clone()));
+        });
+        let host = Arc::new(LayerHost::new(
+            self.conn.clone(),
+            surface.clone(),
+            self.ping.clone(),
+            request_frame,
+        ));
+        host.set_size(size);
+        host.set_scale(scale);
+        window.host = Some(host.clone());
+        if let Some(core) = window.core.as_mut() {
+            // the application and its state survive a hide/show; only the surface changed
+            core.reattach(host)?;
+            core.set_layer_identity(slot, window.output_name.clone());
+        } else {
             let mut context = window.context.take().expect("layer context");
             if let Some(handle) = self.shared_gpu.clone() {
                 context.as_mut().graphics.set_shared(handle);
@@ -698,11 +798,9 @@ impl<A: LayerApp> Inner<A> {
                 self.shared_gpu = core.share_handle();
             }
             window.core = Some(core);
-            for event in window.pending_events.drain(..) {
-                window.core.as_mut().expect("core").handle_event(event);
-            }
-        } else if let Some(core) = &mut window.core {
-            core.resize(size)?;
+        }
+        for event in window.pending_events.drain(..) {
+            window.core.as_mut().expect("core").handle_event(event);
         }
         Ok(())
     }
@@ -726,7 +824,10 @@ impl<A: LayerApp> Inner<A> {
         if let Some(viewport) = &window.viewport {
             viewport.set_destination(width as i32, height as i32);
         }
-        let surface = window.layer.wl_surface();
+        let Some(layer) = window.layer.as_ref() else {
+            return Ok(());
+        };
+        let surface = layer.wl_surface();
         if surface.version() >= 3 {
             surface.set_buffer_scale(buffer_scale(
                 window.scale,
@@ -744,40 +845,220 @@ impl<A: LayerApp> Inner<A> {
         Ok(())
     }
 
-    fn tick(&mut self) -> Result<bool, RunError> {
-        if let Some(error) = self.error.take() {
-            return Err(error);
+    fn hide_window(&mut self, slot: usize) -> Result<(), RunError> {
+        let Some(window) = self.windows[slot].as_mut() else {
+            return Ok(());
+        };
+        if !window.surface.visible {
+            return Ok(());
         }
+        window.surface.visible = false;
+        window.pending_show = None;
+        window.pending_size = None;
+        window.first_configure = false;
+        window.axis_active = false;
+        window.fractional_scale = None;
+        window.logical_size = (0, 0);
+        if let Some(core) = &mut window.core {
+            core.suspend();
+        }
+        window.host = None;
+        let layer = window.layer.take();
+        let viewport = window.viewport.take();
+        let scale_object = window.fractional_scale_object.take();
+        if let Some(layer) = &layer {
+            self.surface_slots.remove(&layer.wl_surface().id());
+        }
+        if let Some(scale_object) = &scale_object {
+            self.fractional_slots.remove(&scale_object.id());
+        }
+        for focused in self.keyboard_slots.values_mut() {
+            if *focused == Some(slot) {
+                *focused = None;
+            }
+        }
+        self.touch_slots.retain(|_, owner| *owner != slot);
+        self.touch_positions.retain(|id, _| self.touch_slots.contains_key(id));
+        if self.pointer_slot == Some(slot) {
+            self.pointer_slot = None;
+        }
+        // the wgpu surface is already gone, so the wayland objects can be released now
+        drop(viewport);
+        drop(scale_object);
+        drop(layer);
+        Ok(())
+    }
+
+    fn show_window(&mut self, slot: usize, overrides: Option<control::ShowWith>) -> Result<(), RunError> {
+        let default = matches!(self.selector, OutputSelector::Default);
+        let (old_output, name, visible) = {
+            let Some(window) = self.windows[slot].as_ref() else {
+                return Ok(());
+            };
+            (
+                window.output.clone(),
+                window.output_name.clone(),
+                window.surface.visible,
+            )
+        };
+        if visible {
+            return Ok(());
+        }
+        // Default lets the compositor choose again, so it always gets None
+        let target = if default {
+            None
+        } else {
+            let mut found = None;
+            for output in self.output_state.outputs() {
+                if self.output_state.info(&output).and_then(|info| info.name) == name {
+                    found = Some(output);
+                    break;
+                }
+            }
+            found.or(old_output.clone())
+        };
+        let info = target
+            .as_ref()
+            .and_then(|output| self.output_state.info(output))
+            .map(LayerOutput::from_info)
+            .unwrap_or_else(LayerOutput::fallback);
+        let Some(window) = self.windows[slot].as_mut() else {
+            return Ok(());
+        };
+        window.surface.visible = true;
+        window.pending_show = overrides;
+        window.pending_size = None;
+        window.first_configure = true;
+        window.logical_size = (0, 0);
+        window.fractional_scale = None;
+        window.axis_active = false;
+        if default {
+            // wait for wl_surface.enter to report the compositor's current default output
+            window.output = None;
+            window.output_name = None;
+            window.output_info = LayerOutput::fallback();
+        } else {
+            window.output_info = info;
+            window.output_name = window.output_info.name.clone();
+            window.scale = window.output_info.scale;
+            window.output = target.clone();
+            if let Some(old) = &old_output
+                && self.output_slots.get(&old.id()) == Some(&slot)
+            {
+                self.output_slots.remove(&old.id());
+            }
+            if let Some(output) = &target {
+                self.output_slots.insert(output.id(), slot);
+            }
+        }
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            match window.surface.layer {
+                Layer::Background => SctkLayer::Background,
+                Layer::Bottom => SctkLayer::Bottom,
+                Layer::Top => SctkLayer::Top,
+                Layer::Overlay => SctkLayer::Overlay,
+            },
+            Some(self.settings.namespace.clone()),
+            target.as_ref(),
+        );
+        window.surface.apply(&layer);
+        let fractional_scale_object = self
+            .fractional_manager
+            .as_ref()
+            .map(|manager| manager.get_fractional_scale(layer.wl_surface(), &self.qh, GlobalData));
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(layer.wl_surface(), &self.qh, GlobalData));
+        let surface_id = layer.wl_surface().id();
+        if let Some(scale_object) = &fractional_scale_object {
+            self.fractional_slots.insert(scale_object.id(), slot);
+        }
+        self.surface_slots.insert(surface_id, slot);
+        layer.commit();
+        window.layer = Some(layer);
+        window.viewport = viewport;
+        window.fractional_scale_object = fractional_scale_object;
+        Ok(())
+    }
+
+    fn apply_visibility(&mut self) -> Result<(), RunError> {
+        enum Action {
+            Hide,
+            Show(Option<control::ShowWith>),
+        }
+        let mut actions = Vec::new();
         for slot in 0..self.windows.len() {
             let Some(window) = self.windows[slot].as_mut() else {
                 continue;
             };
+            let output = if matches!(self.selector, OutputSelector::Default) && window.output.is_none() {
+                None
+            } else {
+                Some(&window.output_info)
+            };
             let control = window.core.as_mut().and_then(Core::layer_control_mut);
-            control::drain(
-                control,
-                &window.layer,
-                &mut window.anchor,
-                &mut window.requested_size,
-                window.output_name.as_deref(),
-            )?;
+            let visibility = control::drain(control, window.layer.as_ref(), &mut window.surface, output)?;
+            match visibility {
+                Some(control::Visibility::Hide) if window.surface.visible => {
+                    actions.push((slot, Action::Hide));
+                }
+                Some(control::Visibility::Show(overrides)) if !window.surface.visible => {
+                    actions.push((slot, Action::Show(overrides)));
+                }
+                _ => {}
+            }
+        }
+        for (slot, action) in actions {
+            match action {
+                Action::Hide => self.hide_window(slot)?,
+                Action::Show(overrides) => self.show_window(slot, overrides)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<bool, RunError> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        self.apply_visibility()?;
+        for slot in 0..self.windows.len() {
+            let Some(window) = self.windows[slot].as_mut() else {
+                continue;
+            };
             let can_present = window.host.as_ref().is_some_and(|host| host.can_present());
-            let redraw = can_present && window.host.as_ref().is_some_and(|host| host.take_redraw());
-            if can_present
-                && (redraw
+            if can_present {
+                let redraw = window.host.as_ref().is_some_and(|host| host.take_redraw());
+                if (redraw
                     || window
                         .core
                         .as_ref()
                         .is_some_and(|core| matches!(core.next_wake(), Wake::Redraw)))
-            {
-                if let Some(core) = &mut window.core {
+                    && let Some(core) = &mut window.core
+                {
                     match core.redraw() {
                         Ok(Flow::Quit) => self.exit = true,
                         Err(error) => return Err(error),
                         Ok(Flow::Continue) => {}
                     }
                 }
+            } else if let Some(core) = &mut window.core
+                && core.has_pending_work()
+            {
+                // a hidden window still runs the app for events, without painting or presenting
+                match core.redraw_hidden() {
+                    Ok(Flow::Quit) => self.exit = true,
+                    Err(error) => return Err(error),
+                    Ok(Flow::Continue) => {}
+                }
             }
         }
+        // a hidden build may have asked to show the window again
+        self.apply_visibility()?;
         if self.exit {
             for window in self.windows.iter_mut().flatten() {
                 if let Some(core) = &mut window.core {
@@ -835,18 +1116,49 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        // only Default needs this: its output is chosen by the compositor and we learn it here
+        if !matches!(self.selector, OutputSelector::Default) {
+            return;
+        }
+        let Some(slot) = self.surface_slots.get(&surface.id()).copied() else {
+            return;
+        };
+        let info = self
+            .output_state
+            .info(output)
+            .map(LayerOutput::from_info)
+            .unwrap_or_else(LayerOutput::fallback);
+        if let Some(window) = self.windows[slot].as_mut() {
+            window.output = Some(output.clone());
+            window.output_name = info.name.clone();
+            window.scale = info.scale;
+            window.output_info = info;
+        }
     }
 
     fn surface_leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if !matches!(self.selector, OutputSelector::Default) {
+            return;
+        }
+        let Some(slot) = self.surface_slots.get(&surface.id()).copied() else {
+            return;
+        };
+        if let Some(window) = self.windows[slot].as_mut()
+            && window.output.as_ref().is_some_and(|current| current == output)
+        {
+            window.output = None;
+            window.output_name = None;
+            window.output_info = LayerOutput::fallback();
+        }
     }
 }
 

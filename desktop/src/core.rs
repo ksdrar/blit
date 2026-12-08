@@ -30,6 +30,8 @@ pub(crate) struct Core<A: Application> {
     modifiers: Modifiers,
     started_at: Instant,
     ui_scale: f32,
+    // applied at the start of the next redraw, when the renderer's frame is empty
+    pending_scale: Option<f32>,
     render_deferred: bool,
     retry_at: Option<Instant>,
     occluded: bool,
@@ -112,6 +114,7 @@ impl<A: Application> Core<A> {
             modifiers: Modifiers::NONE,
             started_at: Instant::now(),
             ui_scale: 1.0,
+            pending_scale: None,
             render_deferred: false,
             retry_at: None,
             occluded: false,
@@ -141,6 +144,16 @@ impl<A: Application> Core<A> {
         self.context.as_mut().graphics.resume(self.host.clone())?;
         self.suspended = false;
         self.resize(self.host.physical_size())
+    }
+
+    /// rebinds a suspended core to a new surface host, keeping the application and context
+    ///
+    /// used when a hidden layer window is shown again on a freshly created surface
+    #[cfg(feature = "layer-shell")]
+    pub fn reattach(&mut self, host: Arc<dyn SurfaceHost>) -> Result<(), RunError> {
+        self.host = host;
+        self.context.as_mut().host = Some(self.host.clone());
+        self.resume()
     }
 
     pub fn suspend(&mut self) {
@@ -205,7 +218,9 @@ impl<A: Application> Core<A> {
     }
 
     pub fn set_scale(&mut self, scale: f32) -> Result<(), RunError> {
-        self.context.as_mut().graphics.set_scale(scale * self.ui_scale);
+        // the renderer rejects scale changes while it holds a recorded frame, so the value is
+        // applied by the next redraw after reset_frame
+        self.pending_scale = Some(scale);
         self.resize(self.host.physical_size())
     }
 
@@ -232,8 +247,7 @@ impl<A: Application> Core<A> {
         };
         if let Some(scale) = scale {
             self.ui_scale = scale.clamp(0.5, 4.0);
-            let scale = self.scale();
-            self.context.as_mut().graphics.set_scale(scale);
+            self.pending_scale = Some(self.host.scale_factor() as f32);
         }
     }
 
@@ -323,6 +337,53 @@ impl<A: Application> Core<A> {
         request_frame
     }
 
+    /// whether input, a requested frame or a due timer is waiting
+    ///
+    /// unlike [`Self::next_wake`] this ignores the presentation state, so a hidden window can
+    /// still run the application for pending work
+    #[cfg(feature = "layer-shell")]
+    pub fn has_pending_work(&self) -> bool {
+        !self.inputs.is_empty()
+            || self.tree.has_pending_redraw()
+            || self
+                .tree
+                .next_timer_deadline()
+                .is_some_and(|deadline| deadline <= self.started_at.elapsed())
+    }
+
+    /// runs the application for pending work while its surface is hidden
+    ///
+    /// builds and lays out the tree without painting to the graphics backend or presenting, so
+    /// the app can react to events (for example by showing the window again) without driving
+    /// visual frames
+    #[cfg(feature = "layer-shell")]
+    pub fn redraw_hidden(&mut self) -> Result<Flow, RunError> {
+        let scale = self.scale().max(f32::EPSILON);
+        let physical = self.host.physical_size();
+        let info = FrameInfo::new(Size::new(physical.width as f32 / scale, physical.height as f32 / scale));
+        let time = self.started_at.elapsed();
+        let no_input = self.inputs.is_empty().then_some(Input::None);
+        for input in self.inputs.drain(..).chain(no_input) {
+            self.context.as_mut().graphics.reset_frame();
+            self.tree
+                .build(&mut self.context, info, time, input, |ui: blit::Ui<'_, A::Context>| {
+                    self.app.build(ui)
+                });
+            self.context.as_mut().pending_paste = None;
+            if self.context.as_mut().quit {
+                return Ok(Flow::Quit);
+            }
+            self.tree.layout(&mut self.context);
+        }
+        let requested = std::mem::take(&mut self.context.as_mut().paste_requested);
+        if requested && let Some(clipboard) = &self.context.as_mut().clipboard {
+            clipboard.request_paste(self.waker.clone());
+        }
+        // release retained paint values without touching the suspended graphics surface
+        self.tree.paint(&mut self.context, |_, _, _| {}, |_| {});
+        Ok(Flow::Continue)
+    }
+
     pub fn next_wake(&self) -> Wake {
         if self.render_deferred {
             return retry_wake(self.retry_at, Instant::now());
@@ -371,6 +432,9 @@ impl<A: Application> Core<A> {
             let desktop = self.context.as_mut();
             desktop.profiler.begin_frame(time);
             desktop.graphics.reset_frame();
+            if let Some(scale) = self.pending_scale.take() {
+                desktop.graphics.set_scale(scale * self.ui_scale);
+            }
         }
         for input in self.inputs.drain(..).chain(no_input) {
             self.tree

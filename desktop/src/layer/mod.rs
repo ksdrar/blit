@@ -11,7 +11,7 @@ mod host;
 mod input;
 mod state;
 
-pub use control::LayerControl;
+pub use control::{LayerControl, LayerOverrides};
 
 pub(crate) trait LayerApp: Application<Graphics = crate::wgpu::Backend> {}
 impl<A: Application<Graphics = crate::wgpu::Backend>> LayerApp for A {}
@@ -160,27 +160,43 @@ impl LayerOutput {
 
 /// one window created by a multi-output context factory
 ///
-/// a `None` size inherits `LayerMultiConfig::size`; use [`LayerWindow::size`] to override it
-/// for a specific output
+/// a `None` size or margin inherits `LayerMultiConfig`; use [`LayerWindow::size`] and
+/// [`LayerWindow::margin`] to override them for a specific output
 pub struct LayerWindow<C> {
     pub context: C,
     pub size: Option<(u32, u32)>,
+    pub margin: Option<Margin>,
 }
 
 impl<C> LayerWindow<C> {
     pub fn new(context: C) -> Self {
-        Self { context, size: None }
+        Self {
+            context,
+            size: None,
+            margin: None,
+        }
     }
 
     pub fn size(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
         self
     }
+
+    pub fn margin(mut self, margin: Margin) -> Self {
+        self.margin = Some(margin);
+        self
+    }
 }
 
-/// settings for a layer surface
-pub struct LayerConfig<C> {
-    pub context: C,
+/// settings for a single layer surface
+///
+/// `make_context` is called once with the output before the surface is created. It returns a
+/// [`LayerWindow`], so the context, size and margin can be chosen per output. For
+/// [`OutputSelector::Default`] the compositor only reports the chosen output after the surface
+/// is mapped, so the factory receives a fallback; use [`LayerControl::output`] from the
+/// application's build to read the final output.
+pub struct LayerConfig<F> {
+    pub make_context: F,
     pub namespace: String,
     pub layer: Layer,
     pub anchor: Anchor,
@@ -206,7 +222,7 @@ pub(crate) struct LayerSettings {
     pub output: OutputSelector,
 }
 
-impl<C> LayerConfig<C> {
+impl<F> LayerConfig<F> {
     fn settings(&self) -> LayerSettings {
         LayerSettings {
             namespace: self.namespace.clone(),
@@ -258,7 +274,10 @@ pub struct LayerSession<A: Application<Graphics = crate::wgpu::Backend>> {
 
 impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     /// connects to the compositor and creates the layer surface
-    pub fn new(config: LayerConfig<A::Context>) -> Result<Self, RunError> {
+    pub fn new<F>(config: LayerConfig<F>) -> Result<Self, RunError>
+    where
+        F: FnOnce(&LayerOutput) -> LayerWindow<A::Context> + 'static,
+    {
         if !single_selector(&config.output) {
             return Err(RunError::Wayland(
                 "run_layer needs Default or Name; use run_layer_multi for Names or All".into(),
@@ -266,7 +285,12 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
         }
         let settings = config.settings();
         Ok(Self {
-            state: state::State::new(settings, state::ContextSource::Single(Some(config.context)), false)?,
+            state: state::State::new(
+                settings,
+                state::ContextSource::Single(None),
+                false,
+                Some(Box::new(config.make_context)),
+            )?,
         })
     }
 
@@ -286,6 +310,7 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
                 settings,
                 state::ContextSource::Multi(Box::new(config.make_context)),
                 true,
+                None,
             )?,
         })
     }
@@ -303,9 +328,10 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
 ///
 /// with `OutputSelector::Default` a compositor close also ends the session; a named output
 /// stays alive and its surface is recreated when the output reconnects
-pub fn run_layer<A>(config: LayerConfig<A::Context>) -> Result<(), RunError>
+pub fn run_layer<A, F>(config: LayerConfig<F>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
+    F: FnOnce(&LayerOutput) -> LayerWindow<A::Context> + 'static,
 {
     let mut session = LayerSession::<A>::new(config)?;
     while session.pump(None)? {}
@@ -385,6 +411,15 @@ mod tests {
         let window = super::LayerWindow::new(()).size(2560, 40);
         assert_eq!(window.size, Some((2560, 40)));
         assert_eq!(super::LayerWindow::new(()).size, None);
+        let margin = super::Margin {
+            top: 1,
+            right: 2,
+            bottom: 3,
+            left: 4,
+        };
+        let window = super::LayerWindow::new(()).margin(margin);
+        assert_eq!(window.margin, Some(margin));
+        assert_eq!(super::LayerWindow::new(()).margin, None);
     }
 
     #[test]

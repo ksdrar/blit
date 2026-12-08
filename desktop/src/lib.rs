@@ -19,8 +19,8 @@
 //! keyboard events; use `OnDemand` for a launcher or `Exclusive` for an overlay.
 //!
 //! ```ignore
-//! blit_desktop::layer::run_layer::<MyApp>(blit_desktop::layer::LayerConfig {
-//!     context: DesktopContext::new(graphics),
+//! blit_desktop::layer::run_layer::<MyApp, _>(blit_desktop::layer::LayerConfig {
+//!     make_context: |output| blit_desktop::layer::LayerWindow::new(DesktopContext::new(graphics)),
 //!     namespace: "my-bar".into(),
 //!     layer: blit_desktop::layer::Layer::Top,
 //!     anchor: blit_desktop::layer::Anchor::TOP | blit_desktop::layer::Anchor::LEFT,
@@ -35,8 +35,13 @@
 //! `run_layer_multi` creates one layer surface per selected output, with an independent
 //! application and context for each. Use `OutputSelector::All` for every connected monitor or
 //! `OutputSelector::Names` for a subset; outputs connected while running are added automatically.
-//! The factory receives a `LayerOutput` and returns a `LayerWindow`; use `LayerWindow::size` to
-//! override the surface size for a specific monitor.
+//! The factory receives a `LayerOutput` and returns a `LayerWindow`; use `LayerWindow::size` or
+//! `LayerWindow::margin` to override the surface size or margin for a specific monitor.
+//!
+//! A layer window can be hidden and shown at runtime through the `LayerControl` in its context
+//! (`context.layer()`). Showing a `Default` window lets the compositor choose its current
+//! default output again. `LayerControl::show_with` receives that output's `LayerOutput` and
+//! returns `LayerOverrides` to set a new size or margin before the window is drawn again.
 //!
 //! # custom context
 //!
