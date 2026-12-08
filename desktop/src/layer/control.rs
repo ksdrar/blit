@@ -178,6 +178,9 @@ pub(crate) enum Visibility {
 /// queues runtime changes to a layer surface
 ///
 /// requests are applied by the driver on its next iteration
+///
+/// Not `Send`: it may hold a [`show_with`](Self::show_with) closure that is not `Send`, and it
+/// is only reachable from the application on the event-loop thread.
 #[derive(Default)]
 pub struct LayerControl {
     requests: Vec<Request>,

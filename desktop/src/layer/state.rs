@@ -700,10 +700,14 @@ impl<A: LayerApp> Inner<A> {
         let Some(layer) = window.layer.as_ref() else {
             return Ok(());
         };
+        // nothing to attach the surface to yet
+        if window.core.is_none() && window.context.is_none() {
+            return Ok(());
+        }
         let mut override_size = None;
         if let Some(show) = window.pending_show.take() {
-            // wl_surface.enter normally arrives before configure; fall back to the first
-            // output when it has not, and update it when enter arrives later
+            // the compositor's output is only reported after the surface is mapped, so fall
+            // back to the first output here and update it when wl_surface.enter arrives
             let info = if window.output_info.name.is_some() {
                 window.output_info.clone()
             } else {
@@ -986,14 +990,13 @@ impl<A: LayerApp> Inner<A> {
             Show(Option<control::ShowWith>),
         }
         let mut actions = Vec::new();
+        let default = matches!(self.selector, OutputSelector::Default);
         for slot in 0..self.windows.len() {
             let Some(window) = self.windows[slot].as_mut() else {
                 continue;
             };
             // a hidden window reports no output; Default also has none until it is mapped
-            let output = if !window.surface.visible
-                || (matches!(self.selector, OutputSelector::Default) && window.output.is_none())
-            {
+            let output = if !window.surface.visible || (default && window.output.is_none()) {
                 None
             } else {
                 Some(&window.output_info)
@@ -1153,9 +1156,6 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
         surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
-        if !matches!(self.selector, OutputSelector::Default) {
-            return;
-        }
         let Some(slot) = self.surface_slots.get(&surface.id()).copied() else {
             return;
         };

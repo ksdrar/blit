@@ -38,8 +38,6 @@ layer shell on every connected output:
 nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --example desktop-layer-multi-demo
 ```
 
-use `OutputSelector::Names(vec![...])` with `run_layer_multi` to target specific monitors. The `make_context` factory receives each output's name and returns a `LayerWindow`; call `LayerWindow::size(w, h)` there to override the size for one monitor. `scripts/layer-smoke.sh` runs a headless sway smoke test. Set `BLIT_LAYER_TRACE=1` when building to compile in layer/Vulkan diagnostics; without it the logging has no runtime effect.
-
 ## example
 
 each frame, blit:

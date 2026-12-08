@@ -349,18 +349,14 @@ impl<A: Application> Core<A> {
         request_frame
     }
 
-    /// whether input, a requested frame or a due timer is waiting
+    /// whether input or a requested frame is waiting
     ///
     /// unlike [`Self::next_wake`] this ignores the presentation state, so a hidden window can
-    /// still run the application for pending work
+    /// still run the application for pending work. Timers are deliberately excluded: a hidden
+    /// window is quiescent and only runs in response to real input or an explicit frame request.
     #[cfg(feature = "layer-shell")]
     pub fn has_pending_work(&self) -> bool {
-        !self.inputs.is_empty()
-            || self.tree.frame_requested()
-            || self
-                .tree
-                .next_timer_deadline()
-                .is_some_and(|deadline| deadline <= self.started_at.elapsed())
+        !self.inputs.is_empty() || self.tree.frame_requested()
     }
 
     /// runs the application for pending work while its surface is hidden
@@ -376,9 +372,11 @@ impl<A: Application> Core<A> {
         let time = self.started_at.elapsed();
         let stages = self.stages;
         self.context.as_mut().profiler.begin_frame(time);
+        self.context.as_mut().graphics.reset_frame();
+        // a scale change while hidden is applied by the next visible redraw: hidden frames
+        // never present, so there is nothing to rescale here
         let no_input = self.inputs.is_empty().then_some(Input::None);
         for input in self.inputs.drain(..).chain(no_input) {
-            self.context.as_mut().graphics.reset_frame();
             self.tree
                 .build(&mut self.context, info, time, input, |ui: blit::Ui<'_, A::Context>| {
                     self.app.build(ui)
@@ -400,8 +398,10 @@ impl<A: Application> Core<A> {
         if requested && let Some(clipboard) = &self.context.as_mut().clipboard {
             clipboard.request_paste(self.waker.clone());
         }
-        // release retained paint values without touching the suspended graphics surface
+        // paint releases retained values, but its commands are never presented: drop them so
+        // the renderer's display list is empty between hidden frames
         self.tree.paint(&mut self.context, |_, _, _| {}, |_| {});
+        self.context.as_mut().graphics.reset_frame();
         self.context.as_mut().profiler.cancel_frame();
         Ok(Flow::Continue)
     }
