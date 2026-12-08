@@ -20,7 +20,7 @@
 //!
 //! ```ignore
 //! blit_desktop::layer::run_layer::<MyApp, _>(blit_desktop::layer::LayerConfig {
-//!     make_context: |output| blit_desktop::layer::LayerWindow::new(DesktopContext::new(graphics)),
+//!     make_context: |_output| blit_desktop::layer::LayerWindow::new(DesktopContext::new(graphics)),
 //!     namespace: "my-bar".into(),
 //!     layer: blit_desktop::layer::Layer::Top,
 //!     anchor: blit_desktop::layer::Anchor::TOP | blit_desktop::layer::Anchor::LEFT,

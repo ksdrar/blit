@@ -7,7 +7,7 @@ use crate::RunError;
 
 use super::{Anchor, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin, size_error};
 
-fn sctk_layer(layer: Layer) -> SctkLayer {
+pub(super) fn sctk_layer(layer: Layer) -> SctkLayer {
     match layer {
         Layer::Background => SctkLayer::Background,
         Layer::Bottom => SctkLayer::Bottom,
@@ -145,7 +145,9 @@ impl Request {
 /// size and margin overrides applied when a hidden window is shown again
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayerOverrides {
+    /// replaces the stored surface size; a zero axis keeps the compositor's value
     pub size: Option<(u32, u32)>,
+    /// replaces the stored surface margin
     pub margin: Option<Margin>,
 }
 
@@ -231,9 +233,11 @@ impl LayerControl {
 
     /// shows the layer window with size or margin overrides
     ///
-    /// `show_with` receives the output the window is shown on. The overrides are written into
-    /// the window's stored layer state and persist until changed. Does nothing when the window
-    /// is already visible.
+    /// `show_with` receives the output the window is shown on when it is known; for
+    /// [`OutputSelector::Default`](super::OutputSelector::Default) the compositor's choice is
+    /// only reported after the surface is mapped, so the last known output is not kept and a
+    /// fallback may be passed. The overrides are written into the window's stored layer state
+    /// and persist until changed. Does nothing when the window is already visible.
     pub fn show_with<F>(&mut self, overrides: F)
     where
         F: FnOnce(&LayerOutput) -> LayerOverrides + 'static,
@@ -265,7 +269,9 @@ pub(crate) fn drain(
     let Some(control) = control else {
         return Ok(None);
     };
-    control.output = output.cloned();
+    if control.output.as_ref() != output {
+        control.output = output.cloned();
+    }
     let output_name = output.and_then(|output| output.name.as_deref());
     let (requests, visibility) = control.take();
     let had_requests = !requests.is_empty();

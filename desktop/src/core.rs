@@ -156,6 +156,18 @@ impl<A: Application> Core<A> {
         self.resume()
     }
 
+    /// releases the surface host while keeping the application and context
+    ///
+    /// the returned host must be dropped after the wayland surface it wraps
+    #[cfg(feature = "layer-shell")]
+    pub fn detach(&mut self) -> Arc<dyn SurfaceHost> {
+        let size = self.host.physical_size();
+        let scale = self.host.scale_factor();
+        self.suspend();
+        self.context.as_mut().host = None;
+        std::mem::replace(&mut self.host, Arc::new(crate::host::DetachedHost::new(size, scale)))
+    }
+
     pub fn suspend(&mut self) {
         #[cfg(feature = "layer-shell")]
         if cfg!(layer_trace) {
@@ -344,7 +356,7 @@ impl<A: Application> Core<A> {
     #[cfg(feature = "layer-shell")]
     pub fn has_pending_work(&self) -> bool {
         !self.inputs.is_empty()
-            || self.tree.has_pending_redraw()
+            || self.tree.frame_requested()
             || self
                 .tree
                 .next_timer_deadline()
@@ -362,6 +374,8 @@ impl<A: Application> Core<A> {
         let physical = self.host.physical_size();
         let info = FrameInfo::new(Size::new(physical.width as f32 / scale, physical.height as f32 / scale));
         let time = self.started_at.elapsed();
+        let stages = self.stages;
+        self.context.as_mut().profiler.begin_frame(time);
         let no_input = self.inputs.is_empty().then_some(Input::None);
         for input in self.inputs.drain(..).chain(no_input) {
             self.context.as_mut().graphics.reset_frame();
@@ -369,11 +383,18 @@ impl<A: Application> Core<A> {
                 .build(&mut self.context, info, time, input, |ui: blit::Ui<'_, A::Context>| {
                     self.app.build(ui)
                 });
-            self.context.as_mut().pending_paste = None;
-            if self.context.as_mut().quit {
+            let desktop = self.context.as_mut();
+            desktop.pending_paste = None;
+            desktop.profiler.mark(stages.build, || self.started_at.elapsed());
+            if desktop.quit {
+                desktop.profiler.cancel_frame();
                 return Ok(Flow::Quit);
             }
             self.tree.layout(&mut self.context);
+            self.context
+                .as_mut()
+                .profiler
+                .mark(stages.layout, || self.started_at.elapsed());
         }
         let requested = std::mem::take(&mut self.context.as_mut().paste_requested);
         if requested && let Some(clipboard) = &self.context.as_mut().clipboard {
@@ -381,6 +402,7 @@ impl<A: Application> Core<A> {
         }
         // release retained paint values without touching the suspended graphics surface
         self.tree.paint(&mut self.context, |_, _, _| {}, |_| {});
+        self.context.as_mut().profiler.cancel_frame();
         Ok(Flow::Continue)
     }
 

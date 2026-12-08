@@ -35,14 +35,14 @@ use smithay_client_toolkit::{
     seat::{Capability, SeatHandler, SeatState, keyboard::KeyEvent, pointer::ThemedPointer},
     shell::{
         WaylandSurface,
-        wlr_layer::{Layer as SctkLayer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        wlr_layer::{LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
     },
     shm::{Shm, ShmHandler},
 };
 use winit::dpi::PhysicalSize;
 
 use super::{
-    Layer, LayerApp, LayerOutput, LayerSettings, LayerWindow, OutputSelector, control, host::LayerHost, validate_size,
+    LayerApp, LayerOutput, LayerSettings, LayerWindow, OutputSelector, control, host::LayerHost, validate_size,
 };
 use crate::{
     EventLoopProxy, GraphicsBackend, RunError, SurfaceHost,
@@ -80,8 +80,6 @@ pub(super) struct Window<A: LayerApp> {
     pub(super) surface: control::SurfaceState,
     // runs once when a hidden window is shown again
     pub(super) pending_show: Option<control::ShowWith>,
-    // a size chosen by an override that must win over the compositor's stale configure
-    pub(super) pending_size: Option<(u32, u32)>,
     pub(super) first_configure: bool,
     pub(super) axis_active: bool,
     // identifies this window instance while its slot may be reused
@@ -138,7 +136,7 @@ pub(crate) struct Inner<A: LayerApp> {
     settings: LayerSettings,
     selector: OutputSelector,
     contexts: ContextSource<A::Context>,
-    // the single-window context factory, kept until the output is known
+    // the single-window context factory, consumed when the first window is created
     pending_factory: Option<Box<dyn FnOnce(&LayerOutput) -> LayerWindow<A::Context>>>,
     // recycled single-window contexts, reused when a reconnected output creates a window again
     spare_contexts: Vec<A::Context>,
@@ -175,6 +173,23 @@ fn selector_matches(selector: &OutputSelector, name: Option<&str>) -> bool {
 
 /// resolves a configure size, preferring the compositor, then the last request,
 /// then the last configured size for axes the compositor leaves to the client
+/// applies a size override on top of a configure, keeping the compositor's value for zero axes
+fn resolve_override_size(
+    new_size: (u32, u32),
+    requested: (u32, u32),
+    logical: (u32, u32),
+    override_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let base = resolve_configure_size(new_size, requested, logical);
+    match override_size {
+        Some(override_size) => (
+            if override_size.0 != 0 { override_size.0 } else { base.0 },
+            if override_size.1 != 0 { override_size.1 } else { base.1 },
+        ),
+        None => base,
+    }
+}
+
 fn resolve_configure_size(new_size: (u32, u32), requested: (u32, u32), logical: (u32, u32)) -> (u32, u32) {
     let axis = |configured: u32, requested: u32, logical: u32| {
         if configured != 0 {
@@ -434,12 +449,7 @@ impl<A: LayerApp> Inner<A> {
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
-            match settings.layer {
-                Layer::Background => SctkLayer::Background,
-                Layer::Bottom => SctkLayer::Bottom,
-                Layer::Top => SctkLayer::Top,
-                Layer::Overlay => SctkLayer::Overlay,
-            },
+            control::sctk_layer(settings.layer),
             Some(settings.namespace.clone()),
             output.as_ref(),
         );
@@ -494,7 +504,6 @@ impl<A: LayerApp> Inner<A> {
             logical_size: (0, 0),
             surface: surface_state,
             pending_show: None,
-            pending_size: None,
             first_configure: true,
             axis_active: false,
             generation,
@@ -691,7 +700,7 @@ impl<A: LayerApp> Inner<A> {
         let Some(layer) = window.layer.as_ref() else {
             return Ok(());
         };
-        let mut override_size = window.pending_size.take();
+        let mut override_size = None;
         if let Some(show) = window.pending_show.take() {
             // wl_surface.enter normally arrives before configure; fall back to the first
             // output when it has not, and update it when enter arrives later
@@ -720,15 +729,7 @@ impl<A: LayerApp> Inner<A> {
                 layer.commit();
             }
         }
-        // an override wins on the axes it names; zero axes keep the compositor's value
-        let base = resolve_configure_size(new_size, window.surface.requested, window.logical_size);
-        let size = match override_size {
-            Some(override_size) => (
-                if override_size.0 != 0 { override_size.0 } else { base.0 },
-                if override_size.1 != 0 { override_size.1 } else { base.1 },
-            ),
-            None => base,
-        };
+        let size = resolve_override_size(new_size, window.surface.requested, window.logical_size, override_size);
         let (width, height) = size;
         if width == 0 || height == 0 {
             return Ok(());
@@ -773,7 +774,9 @@ impl<A: LayerApp> Inner<A> {
             core.reattach(host)?;
             core.set_layer_identity(slot, window.output_name.clone());
         } else {
-            let mut context = window.context.take().expect("layer context");
+            let Some(mut context) = window.context.take() else {
+                return Ok(());
+            };
             if let Some(handle) = self.shared_gpu.clone() {
                 context.as_mut().graphics.set_shared(handle);
             }
@@ -854,14 +857,11 @@ impl<A: LayerApp> Inner<A> {
         }
         window.surface.visible = false;
         window.pending_show = None;
-        window.pending_size = None;
         window.first_configure = false;
         window.axis_active = false;
         window.fractional_scale = None;
         window.logical_size = (0, 0);
-        if let Some(core) = &mut window.core {
-            core.suspend();
-        }
+        let host = window.core.as_mut().map(|core| core.detach());
         window.host = None;
         let layer = window.layer.take();
         let viewport = window.viewport.take();
@@ -886,6 +886,7 @@ impl<A: LayerApp> Inner<A> {
         drop(viewport);
         drop(scale_object);
         drop(layer);
+        drop(host);
         Ok(())
     }
 
@@ -927,7 +928,6 @@ impl<A: LayerApp> Inner<A> {
         };
         window.surface.visible = true;
         window.pending_show = overrides;
-        window.pending_size = None;
         window.first_configure = true;
         window.logical_size = (0, 0);
         window.fractional_scale = None;
@@ -955,12 +955,7 @@ impl<A: LayerApp> Inner<A> {
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
-            match window.surface.layer {
-                Layer::Background => SctkLayer::Background,
-                Layer::Bottom => SctkLayer::Bottom,
-                Layer::Top => SctkLayer::Top,
-                Layer::Overlay => SctkLayer::Overlay,
-            },
+            control::sctk_layer(window.surface.layer),
             Some(self.settings.namespace.clone()),
             target.as_ref(),
         );
@@ -995,7 +990,10 @@ impl<A: LayerApp> Inner<A> {
             let Some(window) = self.windows[slot].as_mut() else {
                 continue;
             };
-            let output = if matches!(self.selector, OutputSelector::Default) && window.output.is_none() {
+            // a hidden window reports no output; Default also has none until it is mapped
+            let output = if !window.surface.visible
+                || (matches!(self.selector, OutputSelector::Default) && window.output.is_none())
+            {
                 None
             } else {
                 Some(&window.output_info)
@@ -1046,7 +1044,8 @@ impl<A: LayerApp> Inner<A> {
                         Ok(Flow::Continue) => {}
                     }
                 }
-            } else if let Some(core) = &mut window.core
+            } else if !window.surface.visible
+                && let Some(core) = &mut window.core
                 && core.has_pending_work()
             {
                 // a hidden window still runs the app for events, without painting or presenting
@@ -1119,13 +1118,18 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
         surface: &wl_surface::WlSurface,
         output: &wl_output::WlOutput,
     ) {
-        // only Default needs this: its output is chosen by the compositor and we learn it here
-        if !matches!(self.selector, OutputSelector::Default) {
-            return;
-        }
+        let default = matches!(self.selector, OutputSelector::Default);
         let Some(slot) = self.surface_slots.get(&surface.id()).copied() else {
             return;
         };
+        // Default always learns its output here; other selectors only when it was unknown
+        let track = default
+            || self.windows[slot]
+                .as_ref()
+                .is_some_and(|window| window.output.is_none());
+        if !track {
+            return;
+        }
         let info = self
             .output_state
             .info(output)
@@ -1136,6 +1140,9 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
             window.output_name = info.name.clone();
             window.scale = info.scale;
             window.output_info = info;
+        }
+        if !default {
+            self.output_slots.insert(output.id(), slot);
         }
     }
 
@@ -1370,7 +1377,9 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: LayerApp> Inner<A>);
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputSelector, buffer_scale, resolve_configure_size, selector_matches, wait_time};
+    use super::{
+        OutputSelector, buffer_scale, resolve_configure_size, resolve_override_size, selector_matches, wait_time,
+    };
     use std::time::Duration;
 
     #[test]
@@ -1379,6 +1388,24 @@ mod tests {
         assert_eq!(resolve_configure_size((0, 0), (800, 40), (640, 30)), (800, 40));
         assert_eq!(resolve_configure_size((0, 0), (0, 40), (640, 30)), (640, 40));
         assert_eq!(resolve_configure_size((0, 0), (0, 0), (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn size_overrides_only_replace_the_axes_they_name() {
+        // a zero axis keeps the compositor's value
+        assert_eq!(
+            resolve_override_size((1920, 1080), (0, 40), (0, 0), Some((0, 40))),
+            (1920, 40)
+        );
+        assert_eq!(
+            resolve_override_size((1920, 1080), (0, 40), (0, 0), Some((2560, 0))),
+            (2560, 1080)
+        );
+        assert_eq!(
+            resolve_override_size((0, 0), (800, 40), (640, 30), Some((0, 0))),
+            (800, 40)
+        );
+        assert_eq!(resolve_override_size((1920, 1080), (0, 40), (0, 0), None), (1920, 1080));
     }
 
     #[test]

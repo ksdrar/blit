@@ -504,6 +504,11 @@ impl<C: Context> Tree<C> {
         self.frame_requested = true;
     }
 
+    /// whether a frame was requested since the last build
+    pub fn frame_requested(&self) -> bool {
+        self.frame_requested
+    }
+
     /// returns the area of the node with `id` in the latest layout
     ///
     /// valid after [`Self::layout`]

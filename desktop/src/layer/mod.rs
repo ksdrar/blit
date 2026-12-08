@@ -158,10 +158,11 @@ impl LayerOutput {
     }
 }
 
-/// one window created by a multi-output context factory
+/// one window created by a context factory
 ///
-/// a `None` size or margin inherits `LayerMultiConfig`; use [`LayerWindow::size`] and
-/// [`LayerWindow::margin`] to override them for a specific output
+/// a `None` size or margin inherits the corresponding field of [`LayerConfig`] or
+/// [`LayerMultiConfig`]; use [`LayerWindow::size`] and [`LayerWindow::margin`] to override
+/// them for a specific output
 pub struct LayerWindow<C> {
     pub context: C,
     pub size: Option<(u32, u32)>,
@@ -191,10 +192,13 @@ impl<C> LayerWindow<C> {
 /// settings for a single layer surface
 ///
 /// `make_context` is called once with the output before the surface is created. It returns a
-/// [`LayerWindow`], so the context, size and margin can be chosen per output. For
-/// [`OutputSelector::Default`] the compositor only reports the chosen output after the surface
-/// is mapped, so the factory receives a fallback; use [`LayerControl::output`] from the
-/// application's build to read the final output.
+/// [`LayerWindow`], so the context, size and margin can be chosen per output. Unlike
+/// [`LayerMultiConfig::make_context`] it is `FnOnce`, because a single-window session creates
+/// one window; reconnected outputs reuse the recycled context.
+///
+/// For [`OutputSelector::Default`] the compositor only reports the chosen output after the
+/// surface is mapped, so the factory receives a fallback. The last known output is not kept:
+/// use [`LayerControl::output`] from the application's build to read the final output.
 pub struct LayerConfig<F> {
     pub make_context: F,
     pub namespace: String,
