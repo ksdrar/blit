@@ -308,6 +308,21 @@ impl<A: Application> Core<A> {
         }
     }
 
+    /// handles a pointer move, returning whether a redraw was requested
+    ///
+    /// with `DesktopContext::filter_pointer_motion` enabled, a move that cannot change the
+    /// ui only records the new position
+    pub fn pointer_moved(&mut self, position: LogicalPoint, modifiers: Modifiers) -> bool {
+        let filter = self.context.as_mut().filter_pointer_motion;
+        let pending_move = self.inputs.iter().any(|input| matches!(input, Input::MouseMove { .. }));
+        if filter && !pending_move && !self.tree.pointer_motion_requires_build(position) {
+            self.tree.track_pointer(position);
+            return false;
+        }
+        self.push_input(Input::MouseMove { position, modifiers });
+        true
+    }
+
     pub fn cancel_inputs(&mut self) {
         self.modifiers = Modifiers::NONE;
         self.inputs.push(Input::Cancel);

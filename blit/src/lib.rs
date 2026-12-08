@@ -492,6 +492,19 @@ impl<C: Context> Tree<C> {
             || self.motions.iter().any(MotionState::is_active)
     }
 
+    /// whether a pointer move to `position` could change the ui
+    ///
+    /// false when no contact or scroll is active, the hover target is unchanged and no
+    /// widget read the pointer during the last build
+    pub fn pointer_motion_requires_build(&self, position: Point<C::Scalar>) -> bool {
+        self.interaction.pointer_motion_requires_build(position)
+    }
+
+    /// records a pointer position without rebuilding
+    pub fn track_pointer(&mut self, position: Point<C::Scalar>) {
+        self.interaction.track_pointer(position);
+    }
+
     pub fn next_timer_deadline(&self) -> Option<Duration> {
         self.timers
             .iter()

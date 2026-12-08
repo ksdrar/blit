@@ -251,13 +251,11 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
                 ));
             }
             WindowEvent::CursorMoved { position, .. } => {
-                core.request_redraw();
                 self.cursor = Some(position);
                 let position = logical_position(position, core.scale());
-                core.push_input(Input::MouseMove {
-                    position,
-                    modifiers: core.modifiers(),
-                });
+                if core.pointer_moved(position, core.modifiers()) {
+                    core.request_redraw();
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 core.request_redraw();

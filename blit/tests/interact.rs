@@ -626,3 +626,56 @@ fn unmounted_target_cancels_pending_contact() {
     // the ancestor does not inherit the contact
     assert_eq!(step(pointer(Some(1), Move, [30.0, 10.0])), None);
 }
+
+#[test]
+fn pointer_motion_only_rebuilds_when_the_ui_can_change() {
+    let (mut tree, mut context) = tree(Size::uniform(200.0));
+    let interest = Cell::new(None::<&'static str>);
+    let build = |ui: Ui<'_>| {
+        match interest.get() {
+            Some("position") => {
+                ui.mouse_position();
+            }
+            Some("motion") => ui.wants_pointer_motion(),
+            _ => {}
+        }
+        let mut layout = ui.layout(Overlay);
+        let mut child = layout.child();
+        child.insert(Fill('A', Size::uniform(200.0)));
+        child.interact(WATCH);
+    };
+    macro_rules! step {
+        ($input:expr) => {
+            render_inputs(&mut tree, &mut context, Duration::ZERO, [$input], &build)
+        };
+    }
+
+    // the first move enters the widget; the next build stores the hover target
+    step!(pointer(None, Move, [10.0, 10.0]));
+    step!(Input::None);
+    // the same hit target does not need another build
+    assert!(!tree.pointer_motion_requires_build(Point::new(20.0, 20.0)));
+    // leaving the widget does
+    assert!(tree.pointer_motion_requires_build(Point::new(250.0, 250.0)));
+
+    // reading the pointer position keeps rebuilds
+    interest.set(Some("position"));
+    step!(Input::None);
+    assert!(tree.pointer_motion_requires_build(Point::new(20.0, 20.0)));
+    interest.set(None);
+    step!(Input::None);
+    assert!(!tree.pointer_motion_requires_build(Point::new(20.0, 20.0)));
+
+    // explicitly asking for pointer motion does too
+    interest.set(Some("motion"));
+    step!(Input::None);
+    assert!(tree.pointer_motion_requires_build(Point::new(20.0, 20.0)));
+    interest.set(None);
+    step!(Input::None);
+    assert!(!tree.pointer_motion_requires_build(Point::new(20.0, 20.0)));
+
+    // an active contact always rebuilds
+    step!(pointer(None, Down, [10.0, 10.0]));
+    assert!(tree.pointer_motion_requires_build(Point::new(20.0, 20.0)));
+    step!(pointer(None, Up, [10.0, 10.0]));
+}

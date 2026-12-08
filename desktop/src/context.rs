@@ -16,6 +16,7 @@ pub struct DesktopContext<G> {
     pub(crate) clipboard: Option<Clipboard>,
     pub(crate) paste_requested: bool,
     pub(crate) pending_paste: Option<String>,
+    pub(crate) filter_pointer_motion: bool,
     pub(crate) host: Option<Arc<dyn SurfaceHost>>,
     #[cfg(feature = "layer-shell")]
     pub(crate) layer: Option<crate::layer::LayerControl>,
@@ -30,10 +31,27 @@ impl<G: GraphicsBackend> DesktopContext<G> {
             clipboard: None,
             paste_requested: false,
             pending_paste: None,
+            filter_pointer_motion: false,
             host: None,
             #[cfg(feature = "layer-shell")]
             layer: None,
         }
+    }
+
+    /// skips ui rebuilds for pointer moves that cannot change the ui
+    ///
+    /// a move is skipped when no contact or scroll is active, the hover target is unchanged
+    /// and no widget read the pointer during the last build. off by default; widgets that
+    /// match `Input::MouseMove` without reading `mouse_position` should call
+    /// `Ui::wants_pointer_motion`.
+    pub fn filter_pointer_motion(mut self, filter: bool) -> Self {
+        self.filter_pointer_motion = filter;
+        self
+    }
+
+    /// sets [`Self::filter_pointer_motion`] on an existing context
+    pub fn set_filter_pointer_motion(&mut self, filter: bool) {
+        self.filter_pointer_motion = filter;
     }
 
     /// queues runtime changes to the layer surface, if this context drives one

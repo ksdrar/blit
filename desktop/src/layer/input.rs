@@ -237,6 +237,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
             let ui_scale = window.core.as_ref().map_or(1.0, Core::ui_scale);
             let position = logical(event.position, ui_scale);
             self.pointer_position = Some(event.position);
+            let mut redraw = true;
             match &event.kind {
                 PointerEventKind::Enter { .. } => {
                     self.pointer_slot = Some(slot);
@@ -252,10 +253,8 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                 }
                 PointerEventKind::Motion { .. } => {
                     if let Some(core) = &mut window.core {
-                        core.push_input(Input::MouseMove {
-                            position,
-                            modifiers: core.modifiers(),
-                        });
+                        let modifiers = core.modifiers();
+                        redraw = core.pointer_moved(position, modifiers);
                     }
                 }
                 PointerEventKind::Leave { .. } => {
@@ -317,7 +316,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     }
                 }
             }
-            if let Some(core) = &mut window.core {
+            if redraw && let Some(core) = &mut window.core {
                 core.request_redraw();
             }
         }

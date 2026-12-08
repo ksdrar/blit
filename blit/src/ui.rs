@@ -134,7 +134,16 @@ impl<'ui, C: Context, S> Ui<'ui, C, S> {
 
     /// the mouse cursor position, independent of touches
     pub fn mouse_position(&self) -> Option<Point<C::Scalar>> {
+        self.inner.tree.interaction.want_pointer_motion();
         self.inner.tree.interaction.mouse_position
+    }
+
+    /// declare that this widget reacts to raw pointer motion
+    ///
+    /// only needed when matching `Input::MouseMove` without reading
+    /// [`mouse_position`](Self::mouse_position)
+    pub fn wants_pointer_motion(&self) {
+        self.inner.tree.interaction.want_pointer_motion();
     }
 
     /// the position of a contact in this frame

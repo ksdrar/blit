@@ -331,6 +331,10 @@ pub struct InteractionState<T> {
     scroll: Option<TrackedScroll>,
     hits: Vec<HitItem<T>>,
     kinds: Kinds<T>,
+    // hover target from the latest build
+    hover: Option<u32>,
+    // set when a widget reads the pointer during a build
+    pointer_interest: ::core::cell::Cell<bool>,
 }
 
 impl<T: Scalar> InteractionState<T> {
@@ -405,6 +409,7 @@ impl<T: Scalar> InteractionState<T> {
     }
 
     pub fn begin(&mut self, input: &Input<T>, time: Duration, nodes: &[StoredNode]) {
+        self.pointer_interest.set(false);
         self.contacts
             .retain(|tracked| !matches!(tracked.phase, Phase::Ended | Phase::Cancelled));
         for tracked in &mut self.contacts {
@@ -539,6 +544,7 @@ impl<T: Scalar> InteractionState<T> {
             .mouse_position
             .and_then(|position| hit(&self.hits, &self.clips, position))
             .map(|hit| hit.node);
+        self.hover = hover;
         for tracked in &mut self.contacts {
             tracked.hit = hit(&self.hits, &self.clips, tracked.position).map(|hit| hit.node);
         }
@@ -584,6 +590,28 @@ impl<T: Scalar> InteractionState<T> {
             .iter()
             .find(|contact| contact.id == id)
             .map(|contact| contact.position)
+    }
+
+    fn hit_target(&self, position: Point<T>) -> Option<u32> {
+        hit(&self.hits, &self.clips, position).map(|hit| hit.node)
+    }
+
+    /// whether a pointer move to `position` could change anything the ui observes
+    pub(crate) fn pointer_motion_requires_build(&self, position: Point<T>) -> bool {
+        !self.contacts.is_empty()
+            || self.scroll.is_some()
+            || self.pointer_interest.get()
+            || self.hit_target(position) != self.hover
+    }
+
+    /// records the pointer without rebuilding
+    pub(crate) fn track_pointer(&mut self, position: Point<T>) {
+        self.mouse_position = Some(position);
+    }
+
+    /// declares that the next pointer move must rebuild
+    pub(crate) fn want_pointer_motion(&self) {
+        self.pointer_interest.set(true);
     }
 
     fn press(&mut self, source: ContactSource, position: Point<T>, time: Duration) {
