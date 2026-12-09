@@ -41,7 +41,7 @@ use smithay_client_toolkit::{
 };
 use winit::dpi::PhysicalSize;
 
-use super::{LayerApp, LayerOutput, LayerSettings, OutputLayerSettings, OutputSelector, control, host::LayerHost};
+use super::{LayerApp, LayerOutput, LayerSettings, LayerSettingsOverrides, OutputSelector, control, host::LayerHost};
 use crate::{
     EventLoopProxy, GraphicsBackend, RunError, SurfaceHost,
     core::{Core, Flow, Stages, Wake},
@@ -101,11 +101,11 @@ impl<A: LayerApp> Window<A> {
 pub(super) enum ContextSource<C> {
     Single {
         make_context: Option<Box<dyn FnOnce() -> C>>,
-        output_settings: Option<Box<dyn FnOnce(&LayerOutput) -> OutputLayerSettings>>,
+        output_settings: Option<Box<dyn FnOnce(&LayerOutput) -> LayerSettingsOverrides>>,
     },
     Multi {
         make_context: Box<dyn FnMut(&LayerOutput) -> C>,
-        output_settings: Box<dyn FnMut(&LayerOutput) -> OutputLayerSettings>,
+        output_settings: Box<dyn FnMut(&LayerOutput) -> LayerSettingsOverrides>,
     },
 }
 
@@ -427,11 +427,11 @@ impl<A: LayerApp> Inner<A> {
     }
 
     /// the settings for an output's layer; a single window calls its function once
-    fn output_settings(&mut self, output: &LayerOutput) -> OutputLayerSettings {
+    fn output_settings(&mut self, output: &LayerOutput) -> LayerSettingsOverrides {
         match &mut self.contexts {
             ContextSource::Single { output_settings, .. } => output_settings
                 .take()
-                .map_or_else(OutputLayerSettings::default, |settings| settings(output)),
+                .map_or_else(LayerSettingsOverrides::default, |settings| settings(output)),
             ContextSource::Multi { output_settings, .. } => output_settings(output),
         }
     }
@@ -803,22 +803,22 @@ impl<A: LayerApp> Inner<A> {
             };
             let overrides = show(&info);
             let shown_size = overrides.size;
-            let shown_margin = overrides.margin;
-            let shown_region = overrides.input_region.clone();
-            window.surface.apply_overrides(overrides, info.name.as_deref());
+            let has_overrides = overrides.size.is_some()
+                || overrides.margin.is_some()
+                || overrides.anchor.is_some()
+                || overrides.layer.is_some()
+                || overrides.exclusive_zone.is_some()
+                || overrides.keyboard.is_some()
+                || overrides.input_region.is_some();
+            window.surface = window
+                .surface
+                .clone()
+                .with_output_settings(overrides, info.name.as_deref());
             if let Some(size) = shown_size {
                 override_size = Some(size);
             }
-            if let Some((width, height)) = shown_size {
-                layer.set_size(width, height);
-            }
-            if let Some(margin) = shown_margin {
-                layer.set_margin(margin.top, margin.right, margin.bottom, margin.left);
-            }
-            if let Some(region) = &shown_region {
-                control::apply_input_region(&self.compositor, layer, region);
-            }
-            if shown_size.is_some() || shown_margin.is_some() || shown_region.is_some() {
+            if has_overrides {
+                window.surface.apply(layer, &self.compositor);
                 layer.commit();
             }
         }

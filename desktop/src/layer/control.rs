@@ -5,8 +5,8 @@ use smithay_client_toolkit::{
 };
 
 use super::{
-    Anchor, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin,
-    OutputLayerSettings, validate_size,
+    Anchor, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, LayerSettingsOverrides,
+    Margin, validate_size,
 };
 
 pub(super) fn sctk_layer(layer: Layer) -> SctkLayer {
@@ -111,7 +111,7 @@ impl SurfaceState {
     }
 
     /// applies an output's settings over this state, validating the result for the output
-    pub(crate) fn with_output_settings(mut self, settings: OutputLayerSettings, output: Option<&str>) -> Self {
+    pub(crate) fn with_output_settings(mut self, settings: LayerSettingsOverrides, output: Option<&str>) -> Self {
         if let Some(size) = settings.size {
             self.requested = size;
         }
@@ -146,20 +146,6 @@ impl SurfaceState {
         layer.set_layer(sctk_layer(self.layer));
         layer.set_keyboard_interactivity(sctk_keyboard(self.keyboard));
         apply_input_region(compositor, layer, &self.input_region);
-    }
-
-    /// merges overrides into the stored state, validating the resulting size
-    pub(crate) fn apply_overrides(&mut self, overrides: LayerOverrides, output: Option<&str>) {
-        if let Some((width, height)) = overrides.size {
-            validate_size((width, height), self.anchor, output);
-            self.requested = (width, height);
-        }
-        if let Some(margin) = overrides.margin {
-            self.margin = margin;
-        }
-        if let Some(region) = overrides.input_region {
-            self.input_region = region;
-        }
     }
 }
 
@@ -221,39 +207,7 @@ impl Request {
     }
 }
 
-/// size, margin and input region overrides applied when a hidden window is shown again
-#[derive(Clone, Debug, Default)]
-pub struct LayerOverrides {
-    /// replaces the stored surface size; a zero axis keeps the compositor's value
-    pub size: Option<(u32, u32)>,
-    /// replaces the stored surface margin
-    pub margin: Option<Margin>,
-    /// replaces the stored input region
-    pub input_region: Option<InputRegion>,
-}
-
-impl LayerOverrides {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn size(mut self, width: u32, height: u32) -> Self {
-        self.size = Some((width, height));
-        self
-    }
-
-    pub fn margin(mut self, margin: Margin) -> Self {
-        self.margin = Some(margin);
-        self
-    }
-
-    pub fn input_region(mut self, region: InputRegion) -> Self {
-        self.input_region = Some(region);
-        self
-    }
-}
-
-pub(crate) type ShowWith = Box<dyn FnOnce(&LayerOutput) -> LayerOverrides>;
+pub(crate) type ShowWith = Box<dyn FnOnce(&LayerOutput) -> LayerSettingsOverrides>;
 
 /// a pending visibility change
 pub(crate) enum Visibility {
@@ -349,7 +303,7 @@ impl LayerControl {
     /// and persist until changed. Does nothing when the window is already visible.
     pub fn show_with<F>(&mut self, overrides: F)
     where
-        F: FnOnce(&LayerOutput) -> LayerOverrides + 'static,
+        F: FnOnce(&LayerOutput) -> LayerSettingsOverrides + 'static,
     {
         self.visibility = Some(Visibility::Show(Some(Box::new(overrides))));
     }
@@ -405,9 +359,9 @@ pub(crate) fn drain(
 
 #[cfg(test)]
 mod tests {
-    use super::{LayerControl, LayerOverrides, SurfaceState, Visibility, drain, input_rects};
+    use super::{LayerControl, SurfaceState, Visibility, drain, input_rects};
     use crate::layer::{
-        Anchor, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerOutput, Margin, OutputLayerSettings,
+        Anchor, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerOutput, LayerSettingsOverrides, Margin,
     };
 
     fn state() -> SurfaceState {
@@ -435,28 +389,28 @@ mod tests {
 
     #[test]
     fn overrides_update_and_persist_in_the_surface_state() {
-        let mut state = state();
         let margin = Margin {
             top: 1,
             right: 2,
             bottom: 3,
             left: 4,
         };
-        state.apply_overrides(LayerOverrides::new().size(200, 30).margin(margin), None);
-        assert_eq!(state.requested, (200, 30));
-        assert_eq!(state.margin, margin);
+        let applied = state().with_output_settings(
+            LayerSettingsOverrides::default()
+                .size(200, 30)
+                .margin(margin)
+                .input_region(InputRegion::Empty),
+            None,
+        );
+        assert_eq!(applied.requested, (200, 30));
+        assert_eq!(applied.margin, margin);
+        assert_eq!(applied.input_region, InputRegion::Empty);
 
         // a later override only changes what it names
-        state.apply_overrides(LayerOverrides::new().size(50, 5), None);
-        assert_eq!(state.requested, (50, 5));
-        assert_eq!(state.margin, margin);
-    }
-
-    #[test]
-    #[should_panic(expected = "both LEFT and RIGHT anchors are not set")]
-    fn overrides_panic_on_an_invalid_size_for_the_anchor() {
-        let mut state = state();
-        state.apply_overrides(LayerOverrides::new().size(0, 10), None);
+        let applied = applied.with_output_settings(LayerSettingsOverrides::default().size(50, 5), None);
+        assert_eq!(applied.requested, (50, 5));
+        assert_eq!(applied.margin, margin);
+        assert_eq!(applied.input_region, InputRegion::Empty);
     }
 
     #[test]
@@ -469,7 +423,7 @@ mod tests {
             left: 0,
         };
         let applied = base.with_output_settings(
-            OutputLayerSettings {
+            LayerSettingsOverrides {
                 size: Some((640, 20)),
                 margin: Some(margin),
                 ..Default::default()
@@ -487,7 +441,7 @@ mod tests {
     #[should_panic(expected = "both LEFT and RIGHT anchors are not set")]
     fn output_settings_panic_on_an_invalid_size() {
         state().with_output_settings(
-            OutputLayerSettings {
+            LayerSettingsOverrides {
                 size: Some((0, 10)),
                 ..Default::default()
             },
@@ -543,14 +497,17 @@ mod tests {
         let base = state();
         let region = InputRegion::rect(0, 0, 200, 30);
         let applied = base.with_output_settings(
-            OutputLayerSettings {
+            LayerSettingsOverrides {
                 input_region: Some(region.clone()),
                 ..Default::default()
             },
             None,
         );
         assert_eq!(applied.input_region, region);
-        let untouched = state().with_output_settings(OutputLayerSettings::default(), None);
+        let applied = applied.with_output_settings(LayerSettingsOverrides::default().size(50, 5), None);
+        assert_eq!(applied.input_region, region);
+        assert_eq!(applied.requested, (50, 5));
+        let untouched = state().with_output_settings(LayerSettingsOverrides::default(), None);
         assert_eq!(untouched.input_region, InputRegion::All);
     }
 
@@ -564,15 +521,6 @@ mod tests {
     }
 
     #[test]
-    fn overrides_update_the_input_region() {
-        let mut state = state();
-        state.apply_overrides(LayerOverrides::new().input_region(InputRegion::Empty), None);
-        assert_eq!(state.input_region, InputRegion::Empty);
-        state.apply_overrides(LayerOverrides::new().size(50, 5), None);
-        assert_eq!(state.input_region, InputRegion::Empty);
-    }
-
-    #[test]
     fn scale_is_one_before_the_first_drain() {
         assert_eq!(LayerControl::default().scale(), 1.0);
     }
@@ -582,7 +530,7 @@ mod tests {
         let mut control = LayerControl::default();
         control.show_with(|output| {
             assert_eq!(output.name.as_deref(), Some("eDP-1"));
-            LayerOverrides::new().size(320, 40)
+            LayerSettingsOverrides::default().size(320, 40)
         });
         let (_, visibility) = control.take();
         let Some(Visibility::Show(Some(show))) = visibility else {

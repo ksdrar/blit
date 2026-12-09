@@ -21,7 +21,7 @@
 //! ```ignore
 //! blit_desktop::layer::run_layer::<MyApp, _, _>(blit_desktop::layer::LayerConfig {
 //!     make_context: || DesktopContext::new(graphics),
-//!     output_settings: |_output| blit_desktop::layer::OutputLayerSettings::default(),
+//!     output_settings: |_output| blit_desktop::layer::LayerSettingsOverrides::default(),
 //!     namespace: "my-bar".into(),
 //!     layer: blit_desktop::layer::Layer::Top,
 //!     anchor: blit_desktop::layer::Anchor::TOP | blit_desktop::layer::Anchor::LEFT,
@@ -37,7 +37,7 @@
 //! application and context for each. Use `OutputSelector::All` for every connected monitor or
 //! `OutputSelector::Names` for a subset; outputs connected while running are added automatically.
 //! `make_context` receives the `LayerOutput` and returns the context. `output_settings` receives the
-//! same output and returns `OutputLayerSettings`; its `Some` fields override the size, margin,
+//! same output and returns `LayerSettingsOverrides`; its `Some` fields override the size, margin,
 //! anchor, layer, exclusive zone or keyboard setting for that monitor.
 //!
 //! A layer can let clicks pass through with `InputRegion::Empty`, or restrict input to
@@ -49,7 +49,8 @@
 //! A layer window can be hidden and shown at runtime through the `LayerControl` in its context
 //! (`context.layer()`). Showing a `Default` window lets the compositor choose its current
 //! default output again. `LayerControl::show_with` receives that output's `LayerOutput` and
-//! returns `LayerOverrides` to set a new size or margin before the window is drawn again.
+//! returns `LayerSettingsOverrides` to override its layer settings before the window is drawn
+//! again.
 //!
 //! # custom context
 //!

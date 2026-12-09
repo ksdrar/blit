@@ -13,7 +13,7 @@ mod host;
 mod input;
 mod state;
 
-pub use control::{LayerControl, LayerOverrides};
+pub use control::LayerControl;
 
 pub(crate) trait LayerApp: Application<Graphics = crate::wgpu::Backend> {}
 impl<A: Application<Graphics = crate::wgpu::Backend>> LayerApp for A {}
@@ -230,9 +230,9 @@ impl LayerOutput {
 /// layer settings for one output
 ///
 /// a `Some` field replaces the matching value from [`LayerConfig`] or [`LayerMultiConfig`];
-/// `OutputLayerSettings::default()` changes nothing
+/// `LayerSettingsOverrides::default()` changes nothing
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OutputLayerSettings {
+pub struct LayerSettingsOverrides {
     pub size: Option<(u32, u32)>,
     pub margin: Option<Margin>,
     pub anchor: Option<Anchor>,
@@ -242,7 +242,7 @@ pub struct OutputLayerSettings {
     pub input_region: Option<InputRegion>,
 }
 
-impl OutputLayerSettings {
+impl LayerSettingsOverrides {
     pub fn size(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
         self
@@ -385,7 +385,7 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     pub fn new<F, S>(config: LayerConfig<F, S>) -> Result<Self, RunError>
     where
         F: FnOnce() -> A::Context + 'static,
-        S: FnOnce(&LayerOutput) -> OutputLayerSettings + 'static,
+        S: FnOnce(&LayerOutput) -> LayerSettingsOverrides + 'static,
     {
         if !single_selector(&config.output) {
             return Err(RunError::Wayland(
@@ -409,7 +409,7 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     pub fn new_multi<F, S>(config: LayerMultiConfig<F, S>) -> Result<Self, RunError>
     where
         F: FnMut(&LayerOutput) -> A::Context + 'static,
-        S: FnMut(&LayerOutput) -> OutputLayerSettings + 'static,
+        S: FnMut(&LayerOutput) -> LayerSettingsOverrides + 'static,
     {
         if !multi_selector(&config.output) {
             return Err(RunError::Wayland(
@@ -446,7 +446,7 @@ pub fn run_layer<A, F, S>(config: LayerConfig<F, S>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
     F: FnOnce() -> A::Context + 'static,
-    S: FnOnce(&LayerOutput) -> OutputLayerSettings + 'static,
+    S: FnOnce(&LayerOutput) -> LayerSettingsOverrides + 'static,
 {
     let mut session = LayerSession::<A>::new(config)?;
     while session.pump(None)? {}
@@ -462,7 +462,7 @@ pub fn run_layer_multi<A, F, S>(config: LayerMultiConfig<F, S>) -> Result<(), Ru
 where
     A: Application<Graphics = crate::wgpu::Backend>,
     F: FnMut(&LayerOutput) -> A::Context + 'static,
-    S: FnMut(&LayerOutput) -> OutputLayerSettings + 'static,
+    S: FnMut(&LayerOutput) -> LayerSettingsOverrides + 'static,
 {
     let mut session = LayerSession::<A>::new_multi(config)?;
     while session.pump(None)? {}
@@ -524,8 +524,8 @@ mod tests {
     }
 
     #[test]
-    fn output_layer_settings_default_changes_nothing() {
-        let settings = super::OutputLayerSettings::default();
+    fn layer_settings_overrides_default_changes_nothing() {
+        let settings = super::LayerSettingsOverrides::default();
         assert_eq!(settings.size, None);
         assert_eq!(settings.margin, None);
         assert_eq!(settings.anchor, None);
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(settings.exclusive_zone, None);
         assert_eq!(settings.keyboard, None);
         assert_eq!(settings.input_region, None);
-        let sized = super::OutputLayerSettings {
+        let sized = super::LayerSettingsOverrides {
             size: Some((2560, 40)),
             ..Default::default()
         };
@@ -542,14 +542,14 @@ mod tests {
     }
 
     #[test]
-    fn output_layer_settings_builders_set_only_their_field() {
+    fn layer_settings_overrides_builders_set_only_their_field() {
         let margin = super::Margin {
             top: 1,
             right: 2,
             bottom: 3,
             left: 4,
         };
-        let settings = super::OutputLayerSettings::default()
+        let settings = super::LayerSettingsOverrides::default()
             .size(2560, 40)
             .margin(margin)
             .anchor(super::Anchor::TOP | super::Anchor::LEFT)
