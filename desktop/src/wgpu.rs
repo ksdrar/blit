@@ -58,7 +58,7 @@ impl Backend {
         } else {
             surface_config.format = formats
                 .into_iter()
-                .find(|format| !format.is_srgb())
+                .find(|format| !format.has_srgb_suffix())
                 .ok_or_else(|| IoError::other("GPU surface has no non-sRGB format"))?;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

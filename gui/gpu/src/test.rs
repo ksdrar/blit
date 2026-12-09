@@ -73,6 +73,7 @@ fn pipeline_is_valid() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     for _ in 0..2 {
         let bounds = blit::LogicalRect::new(0.0, 0.0, 8.0, 8.0);

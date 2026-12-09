@@ -40,4 +40,4 @@ blit-util = { path = "util", version = "0.1.0" }
 hashbrown = "0.17.1"
 libm = "0.2.16"
 pollster = "1.0.0"
-wgpu = { version = "30.0.1", default-features = false }
+wgpu = { version = "31.0.1", default-features = false }

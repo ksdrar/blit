@@ -9,10 +9,11 @@ description = "desktop backend for blit on linux, macos, and windows"
 [features]
 cpu = ["dep:blit-cpu", "blit-cpu/std", "dep:softbuffer"]
 wgpu = ["dep:blit-wgpu", "dep:pollster", "dep:wgpu"]
+layer-shell = ["wgpu", "dep:smithay-client-toolkit", "dep:wayland-backend"]
 nightly = ["blit-executor/nightly"]
 
 [package.metadata.docs.rs]
-features = ["cpu", "wgpu"]
+features = ["cpu", "wgpu", "layer-shell"]
 
 [dependencies]
 blit.workspace = true
@@ -26,6 +27,8 @@ pollster = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-clipboard = "0.7.3"
+smithay-client-toolkit = { version = "0.21.1", optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
 softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen"], optional = true }
 wgpu = { workspace = true, features = ["std", "vulkan"], optional = true }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }

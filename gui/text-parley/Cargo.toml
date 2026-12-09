@@ -14,7 +14,7 @@ system = ["parley/system"]
 blit.workspace = true
 blit-gui.workspace = true
 blit-util.workspace = true
-parley = { version = "0.12", default-features = false, features = ["std"] }
+parley = { version = "0.14.0", default-features = false, features = ["std"] }
 swash = { version = "0.2", default-features = false, features = ["render", "scale", "std"] }
 
 [lints]

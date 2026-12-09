@@ -15,7 +15,7 @@ use blit_gui::text::{
 use blit_util::cache::{DeferredCache, Equivalent, Scale};
 pub use parley;
 use parley::{
-    Alignment, AlignmentOptions, BreakReason, FontContext, FontFamily, FontFamilyName, FontFeature, FontFeatures,
+    BreakReason, FontContext, FontFamily, FontFamilyName, FontFeature, FontFeatures,
     FontVariation, FontVariations, FontWeight, FontWidth, GenericFamily, Language, Layout, LayoutContext, OverflowWrap,
     PositionedLayoutItem, StyleProperty, WordBreak, setting::Tag,
 };
@@ -695,7 +695,6 @@ impl Backend {
             };
         if !keep {
             shaped.layout.break_all_lines(target_width);
-            shaped.layout.align(Alignment::Start, AlignmentOptions::default());
             shaped.broken_width = target_width;
             if target_width.is_none() {
                 shaped.unwrapped = Some(measure_lines(&shaped.layout, None));

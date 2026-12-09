@@ -130,7 +130,7 @@ impl Renderer {
         text: Box<dyn TextSystem>,
         config: RendererConfig,
     ) -> Self {
-        assert!(!format.is_srgb(), "GPU rendering requires a linear target");
+        assert!(!format.has_srgb_suffix(), "GPU rendering requires a linear target");
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blit gpu data"),
@@ -310,6 +310,7 @@ impl Renderer {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let empty_view = empty_texture.create_view(&Default::default());
         let empty_texture = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -468,6 +469,7 @@ impl Renderer {
             format,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
