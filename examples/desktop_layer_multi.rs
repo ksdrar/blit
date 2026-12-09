@@ -3,7 +3,7 @@ mod common;
 
 use blit_desktop::{
     layer::{
-        Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerMultiConfig, LayerOutput, Margin,
+        Anchor as LayerAnchor, InputRegion, KeyboardInteractivity, Layer, LayerMultiConfig, LayerOutput, Margin,
         OutputLayerSettings, OutputSelector, run_layer_multi,
     },
     wgpu::{self, AlphaPreference},
@@ -21,6 +21,7 @@ fn main() {
         exclusive_zone: 0,
         margin: Margin::default(),
         keyboard: KeyboardInteractivity::Exclusive,
+        input_region: InputRegion::All,
         output: OutputSelector::All,
         make_context: |_output: &LayerOutput| {
             let config = wgpu::Config {
@@ -35,14 +36,11 @@ fn main() {
                 eprintln!("layer on {name}");
             }
             match output.name.as_deref() {
-                Some("HDMI-A-1") => OutputLayerSettings {
-                    size: Some((2560, 40)),
-                    ..Default::default()
-                },
-                Some("eDP-1") => OutputLayerSettings {
-                    size: Some((0, 28)),
-                    ..Default::default()
-                },
+                // a 2560x40 bar that only takes input on itself
+                Some("HDMI-A-1") => OutputLayerSettings::default()
+                    .size(2560, 40)
+                    .input_region(InputRegion::rect(0, 0, 2560, 40)),
+                Some("eDP-1") => OutputLayerSettings::default().size(0, 28),
                 _ => OutputLayerSettings::default(),
             }
         },

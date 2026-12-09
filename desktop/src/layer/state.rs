@@ -450,7 +450,7 @@ impl<A: LayerApp> Inner<A> {
         window.surface =
             control::SurfaceState::new(&self.settings).with_output_settings(overrides, output.name.as_deref());
         if let Some(layer) = &window.layer {
-            window.surface.apply(layer);
+            window.surface.apply(layer, &self.compositor);
             layer.commit();
         }
         window.phase = if window.surface.requested == previous {
@@ -527,7 +527,7 @@ impl<A: LayerApp> Inner<A> {
             Some(settings.namespace.clone()),
             output.as_ref(),
         );
-        surface_state.apply(&layer);
+        surface_state.apply(&layer, &self.compositor);
         layer.commit();
 
         let scale = layer_output.scale;
@@ -802,17 +802,23 @@ impl<A: LayerApp> Inner<A> {
                     .unwrap_or_else(LayerOutput::fallback)
             };
             let overrides = show(&info);
+            let shown_size = overrides.size;
+            let shown_margin = overrides.margin;
+            let shown_region = overrides.input_region.clone();
             window.surface.apply_overrides(overrides, info.name.as_deref());
-            if let Some(size) = overrides.size {
+            if let Some(size) = shown_size {
                 override_size = Some(size);
             }
-            if let Some((width, height)) = overrides.size {
+            if let Some((width, height)) = shown_size {
                 layer.set_size(width, height);
             }
-            if let Some(margin) = overrides.margin {
+            if let Some(margin) = shown_margin {
                 layer.set_margin(margin.top, margin.right, margin.bottom, margin.left);
             }
-            if overrides.size.is_some() || overrides.margin.is_some() {
+            if let Some(region) = &shown_region {
+                control::apply_input_region(&self.compositor, layer, region);
+            }
+            if shown_size.is_some() || shown_margin.is_some() || shown_region.is_some() {
                 layer.commit();
             }
         }
@@ -1046,7 +1052,7 @@ impl<A: LayerApp> Inner<A> {
             Some(self.settings.namespace.clone()),
             target.as_ref(),
         );
-        window.surface.apply(&layer);
+        window.surface.apply(&layer, &self.compositor);
         let fractional_scale_object = self
             .fractional_manager
             .as_ref()
@@ -1086,7 +1092,14 @@ impl<A: LayerApp> Inner<A> {
                 Some(&window.output_info)
             };
             let control = window.core.as_mut().and_then(Core::layer_control_mut);
-            let visibility = control::drain(control, window.layer.as_ref(), &mut window.surface, output, scale);
+            let visibility = control::drain(
+                control,
+                window.layer.as_ref(),
+                &mut window.surface,
+                output,
+                scale,
+                Some(&self.compositor),
+            );
             match visibility {
                 Some(control::Visibility::Hide) if window.surface.visible => {
                     actions.push((slot, Action::Hide));

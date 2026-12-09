@@ -40,6 +40,12 @@
 //! same output and returns `OutputLayerSettings`; its `Some` fields override the size, margin,
 //! anchor, layer, exclusive zone or keyboard setting for that monitor.
 //!
+//! A layer can let clicks pass through with `InputRegion::Empty`, or restrict input to
+//! rectangles with `InputRegion::Rects`, set in the config, per output through
+//! `output_settings`, or at runtime through `LayerControl::set_input_region`. The input
+//! region only affects pointer and touch input; keyboard focus still follows the surface's
+//! keyboard interactivity.
+//!
 //! A layer window can be hidden and shown at runtime through the `LayerControl` in its context
 //! (`context.layer()`). Showing a `Default` window lets the compositor choose its current
 //! default output again. `LayerControl::show_with` receives that output's `LayerOutput` and

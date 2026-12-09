@@ -1,10 +1,12 @@
 use smithay_client_toolkit::{
+    compositor::{CompositorState, Region},
     shell::WaylandSurface,
     shell::wlr_layer::{Anchor as SctkAnchor, KeyboardInteractivity as SctkKeyboard, Layer as SctkLayer, LayerSurface},
 };
 
 use super::{
-    Anchor, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin, OutputLayerSettings, validate_size,
+    Anchor, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin,
+    OutputLayerSettings, validate_size,
 };
 
 pub(super) fn sctk_layer(layer: Layer) -> SctkLayer {
@@ -24,7 +26,35 @@ fn sctk_keyboard(keyboard: KeyboardInteractivity) -> SctkKeyboard {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// the rectangles that receive input, or None for the whole surface (a null region)
+fn input_rects(region: &InputRegion) -> Option<Vec<InputRect>> {
+    match region {
+        InputRegion::All => None,
+        InputRegion::Empty => Some(Vec::new()),
+        InputRegion::Rects(rects) => Some(
+            rects
+                .iter()
+                .filter(|rect| rect.width > 0 && rect.height > 0)
+                .copied()
+                .collect(),
+        ),
+    }
+}
+
+/// sends an input region to a layer surface; it takes effect on the surface's next commit
+pub(crate) fn apply_input_region(compositor: &CompositorState, layer: &LayerSurface, region: &InputRegion) {
+    let Some(rects) = input_rects(region) else {
+        layer.set_input_region(None);
+        return;
+    };
+    let region = Region::new(compositor).expect("failed to create a wl_region for the layer input region");
+    for rect in rects {
+        region.add(rect.x, rect.y, rect.width, rect.height);
+    }
+    layer.set_input_region(Some(region.wl_region()));
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum Request {
     SetSize(u32, u32),
     SetAnchor(Anchor),
@@ -32,13 +62,14 @@ pub(crate) enum Request {
     SetExclusiveZone(i32),
     SetLayer(Layer),
     SetKeyboardInteractivity(KeyboardInteractivity),
+    SetInputRegion(InputRegion),
 }
 
 /// the mutable layer settings owned by a window
 ///
 /// the layer surface may be detached while a window is hidden, so this is the source of truth
 /// and is re-applied whenever a surface is created again.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SurfaceState {
     pub anchor: Anchor,
     pub requested: (u32, u32),
@@ -46,6 +77,7 @@ pub(crate) struct SurfaceState {
     pub exclusive_zone: i32,
     pub layer: Layer,
     pub keyboard: KeyboardInteractivity,
+    pub input_region: InputRegion,
     pub visible: bool,
 }
 
@@ -58,6 +90,7 @@ impl SurfaceState {
             exclusive_zone: settings.exclusive_zone,
             layer: settings.layer,
             keyboard: settings.keyboard,
+            input_region: settings.input_region.clone(),
             visible: true,
         }
     }
@@ -71,6 +104,8 @@ impl SurfaceState {
             exclusive_zone: 0,
             layer: Layer::Background,
             keyboard: KeyboardInteractivity::None,
+            // not clickable while the surface is only waiting for its output
+            input_region: InputRegion::Empty,
             visible: true,
         }
     }
@@ -95,18 +130,22 @@ impl SurfaceState {
         if let Some(keyboard) = settings.keyboard {
             self.keyboard = keyboard;
         }
+        if let Some(region) = settings.input_region {
+            self.input_region = region;
+        }
         validate_size(self.requested, self.anchor, output);
         self
     }
 
     /// applies every stored setting to a freshly created layer surface
-    pub(crate) fn apply(&self, layer: &LayerSurface) {
+    pub(crate) fn apply(&self, layer: &LayerSurface, compositor: &CompositorState) {
         layer.set_anchor(SctkAnchor::from_bits_truncate(self.anchor.bits()));
         layer.set_size(self.requested.0, self.requested.1);
         layer.set_margin(self.margin.top, self.margin.right, self.margin.bottom, self.margin.left);
         layer.set_exclusive_zone(self.exclusive_zone);
         layer.set_layer(sctk_layer(self.layer));
         layer.set_keyboard_interactivity(sctk_keyboard(self.keyboard));
+        apply_input_region(compositor, layer, &self.input_region);
     }
 
     /// merges overrides into the stored state, validating the resulting size
@@ -118,11 +157,20 @@ impl SurfaceState {
         if let Some(margin) = overrides.margin {
             self.margin = margin;
         }
+        if let Some(region) = overrides.input_region {
+            self.input_region = region;
+        }
     }
 }
 
 impl Request {
-    fn apply(self, state: &mut SurfaceState, layer: Option<&LayerSurface>, output: Option<&str>) {
+    fn apply(
+        self,
+        state: &mut SurfaceState,
+        layer: Option<&LayerSurface>,
+        output: Option<&str>,
+        compositor: Option<&CompositorState>,
+    ) {
         match self {
             Self::SetSize(width, height) => {
                 validate_size((width, height), state.anchor, output);
@@ -162,17 +210,26 @@ impl Request {
                     layer.set_keyboard_interactivity(sctk_keyboard(keyboard));
                 }
             }
+            Self::SetInputRegion(region) => {
+                if let Some(layer) = layer {
+                    let compositor = compositor.expect("a live layer surface needs a compositor for its input region");
+                    apply_input_region(compositor, layer, &region);
+                }
+                state.input_region = region;
+            }
         }
     }
 }
 
-/// size and margin overrides applied when a hidden window is shown again
-#[derive(Clone, Copy, Debug, Default)]
+/// size, margin and input region overrides applied when a hidden window is shown again
+#[derive(Clone, Debug, Default)]
 pub struct LayerOverrides {
     /// replaces the stored surface size; a zero axis keeps the compositor's value
     pub size: Option<(u32, u32)>,
     /// replaces the stored surface margin
     pub margin: Option<Margin>,
+    /// replaces the stored input region
+    pub input_region: Option<InputRegion>,
 }
 
 impl LayerOverrides {
@@ -187,6 +244,11 @@ impl LayerOverrides {
 
     pub fn margin(mut self, margin: Margin) -> Self {
         self.margin = Some(margin);
+        self
+    }
+
+    pub fn input_region(mut self, region: InputRegion) -> Self {
+        self.input_region = Some(region);
         self
     }
 }
@@ -247,6 +309,14 @@ impl LayerControl {
 
     pub fn set_keyboard_interactivity(&mut self, keyboard: KeyboardInteractivity) {
         self.requests.push(Request::SetKeyboardInteractivity(keyboard));
+    }
+
+    /// sets the part of the surface that receives pointer and touch input
+    ///
+    /// input outside the region passes to the surface below. while the window is hidden the
+    /// region is stored and applied when it is shown again
+    pub fn set_input_region(&mut self, region: InputRegion) {
+        self.requests.push(Request::SetInputRegion(region));
     }
 
     /// hides or shows the layer window
@@ -314,6 +384,7 @@ pub(crate) fn drain(
     state: &mut SurfaceState,
     output: Option<&LayerOutput>,
     scale: f32,
+    compositor: Option<&CompositorState>,
 ) -> Option<Visibility> {
     let control = control?;
     if control.output.as_ref() != output {
@@ -324,7 +395,7 @@ pub(crate) fn drain(
     let (requests, visibility) = control.take();
     let had_requests = !requests.is_empty();
     for request in requests {
-        request.apply(state, layer, output_name);
+        request.apply(state, layer, output_name, compositor);
     }
     if had_requests && let Some(layer) = layer {
         layer.commit();
@@ -334,8 +405,10 @@ pub(crate) fn drain(
 
 #[cfg(test)]
 mod tests {
-    use super::{LayerControl, LayerOverrides, SurfaceState, Visibility, drain};
-    use crate::layer::{Anchor, KeyboardInteractivity, Layer, LayerOutput, Margin, OutputLayerSettings};
+    use super::{LayerControl, LayerOverrides, SurfaceState, Visibility, drain, input_rects};
+    use crate::layer::{
+        Anchor, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerOutput, Margin, OutputLayerSettings,
+    };
 
     fn state() -> SurfaceState {
         SurfaceState {
@@ -345,6 +418,7 @@ mod tests {
             exclusive_zone: 20,
             layer: Layer::Top,
             keyboard: KeyboardInteractivity::None,
+            input_region: InputRegion::All,
             visible: true,
         }
     }
@@ -441,13 +515,61 @@ mod tests {
         let mut control = LayerControl::default();
         let mut state = state();
         let output = output();
-        let visibility = drain(Some(&mut control), None, &mut state, Some(&output), 1.5);
+        let visibility = drain(Some(&mut control), None, &mut state, Some(&output), 1.5, None);
         assert!(visibility.is_none());
         assert_eq!(control.output(), Some(&output));
         assert_eq!(control.scale(), 1.5);
-        drain(Some(&mut control), None, &mut state, None, 2.0);
+        drain(Some(&mut control), None, &mut state, None, 2.0, None);
         assert!(control.output().is_none());
         assert_eq!(control.scale(), 2.0);
+    }
+
+    #[test]
+    fn input_region_converts_to_rectangles() {
+        assert_eq!(input_rects(&InputRegion::All), None);
+        assert_eq!(input_rects(&InputRegion::Empty), Some(Vec::new()));
+        assert_eq!(
+            input_rects(&InputRegion::Rects(vec![
+                InputRect::new(0, 0, 100, 20),
+                InputRect::new(5, 5, 0, 10),
+                InputRect::new(-10, 0, 50, 10),
+            ])),
+            Some(vec![InputRect::new(0, 0, 100, 20), InputRect::new(-10, 0, 50, 10)])
+        );
+    }
+
+    #[test]
+    fn output_settings_override_the_input_region_only_when_set() {
+        let base = state();
+        let region = InputRegion::rect(0, 0, 200, 30);
+        let applied = base.with_output_settings(
+            OutputLayerSettings {
+                input_region: Some(region.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(applied.input_region, region);
+        let untouched = state().with_output_settings(OutputLayerSettings::default(), None);
+        assert_eq!(untouched.input_region, InputRegion::All);
+    }
+
+    #[test]
+    fn drain_stores_an_input_region_without_a_live_surface() {
+        let mut control = LayerControl::default();
+        let mut state = state();
+        control.set_input_region(InputRegion::Empty);
+        drain(Some(&mut control), None, &mut state, None, 1.0, None);
+        assert_eq!(state.input_region, InputRegion::Empty);
+    }
+
+    #[test]
+    fn overrides_update_the_input_region() {
+        let mut state = state();
+        state.apply_overrides(LayerOverrides::new().input_region(InputRegion::Empty), None);
+        assert_eq!(state.input_region, InputRegion::Empty);
+        state.apply_overrides(LayerOverrides::new().size(50, 5), None);
+        assert_eq!(state.input_region, InputRegion::Empty);
     }
 
     #[test]

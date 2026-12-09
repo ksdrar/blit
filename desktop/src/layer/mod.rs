@@ -126,6 +126,45 @@ pub struct Margin {
     pub left: i32,
 }
 
+/// a rectangle in surface-local coordinates, in logical pixels from the surface's top-left corner
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InputRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl InputRect {
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self { x, y, width, height }
+    }
+}
+
+/// the part of a layer surface that receives pointer and touch input
+///
+/// input outside the region is delivered to the surface below instead, so a layer can let
+/// clicks pass through. keyboard focus is unaffected and still follows the surface's
+/// keyboard interactivity. rectangles with a non-positive size are ignored, and the
+/// compositor clips the rest to the surface
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum InputRegion {
+    /// the whole surface receives input; the compositor default
+    #[default]
+    All,
+    /// no input anywhere: every click passes through to the surface below
+    Empty,
+    /// only the given rectangles receive input
+    Rects(Vec<InputRect>),
+}
+
+impl InputRegion {
+    /// a single rectangle that receives input
+    pub fn rect(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self::Rects(vec![InputRect::new(x, y, width, height)])
+    }
+}
+
 /// how the compositor may focus a layer surface
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyboardInteractivity {
@@ -192,7 +231,7 @@ impl LayerOutput {
 ///
 /// a `Some` field replaces the matching value from [`LayerConfig`] or [`LayerMultiConfig`];
 /// `OutputLayerSettings::default()` changes nothing
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OutputLayerSettings {
     pub size: Option<(u32, u32)>,
     pub margin: Option<Margin>,
@@ -200,6 +239,44 @@ pub struct OutputLayerSettings {
     pub layer: Option<Layer>,
     pub exclusive_zone: Option<i32>,
     pub keyboard: Option<KeyboardInteractivity>,
+    pub input_region: Option<InputRegion>,
+}
+
+impl OutputLayerSettings {
+    pub fn size(mut self, width: u32, height: u32) -> Self {
+        self.size = Some((width, height));
+        self
+    }
+
+    pub fn margin(mut self, margin: Margin) -> Self {
+        self.margin = Some(margin);
+        self
+    }
+
+    pub fn anchor(mut self, anchor: Anchor) -> Self {
+        self.anchor = Some(anchor);
+        self
+    }
+
+    pub fn layer(mut self, layer: Layer) -> Self {
+        self.layer = Some(layer);
+        self
+    }
+
+    pub fn exclusive_zone(mut self, zone: i32) -> Self {
+        self.exclusive_zone = Some(zone);
+        self
+    }
+
+    pub fn keyboard(mut self, keyboard: KeyboardInteractivity) -> Self {
+        self.keyboard = Some(keyboard);
+        self
+    }
+
+    pub fn input_region(mut self, region: InputRegion) -> Self {
+        self.input_region = Some(region);
+        self
+    }
 }
 
 /// settings for a single layer surface
@@ -225,6 +302,9 @@ pub struct LayerConfig<F, S> {
     pub exclusive_zone: i32,
     pub margin: Margin,
     pub keyboard: KeyboardInteractivity,
+    /// the part of the surface that receives pointer and touch input; use InputRegion::All
+    /// for the whole surface
+    pub input_region: InputRegion,
     pub output: OutputSelector,
 }
 
@@ -238,6 +318,7 @@ pub(crate) struct LayerSettings {
     pub exclusive_zone: i32,
     pub margin: Margin,
     pub keyboard: KeyboardInteractivity,
+    pub input_region: InputRegion,
     pub output: OutputSelector,
 }
 
@@ -251,6 +332,7 @@ impl<F, S> LayerConfig<F, S> {
             exclusive_zone: self.exclusive_zone,
             margin: self.margin,
             keyboard: self.keyboard,
+            input_region: self.input_region.clone(),
             output: self.output.clone(),
         }
     }
@@ -266,6 +348,7 @@ impl<F, S> LayerMultiConfig<F, S> {
             exclusive_zone: self.exclusive_zone,
             margin: self.margin,
             keyboard: self.keyboard,
+            input_region: self.input_region.clone(),
             output: self.output.clone(),
         }
     }
@@ -281,6 +364,9 @@ pub struct LayerMultiConfig<F, S> {
     pub exclusive_zone: i32,
     pub margin: Margin,
     pub keyboard: KeyboardInteractivity,
+    /// the part of each surface that receives pointer and touch input; use InputRegion::All
+    /// for the whole surface
+    pub input_region: InputRegion,
     pub output: OutputSelector,
     /// creates the context for each output, including outputs connected while running and
     /// reconnected outputs
@@ -446,12 +532,47 @@ mod tests {
         assert_eq!(settings.layer, None);
         assert_eq!(settings.exclusive_zone, None);
         assert_eq!(settings.keyboard, None);
+        assert_eq!(settings.input_region, None);
         let sized = super::OutputLayerSettings {
             size: Some((2560, 40)),
             ..Default::default()
         };
         assert_eq!(sized.size, Some((2560, 40)));
         assert_eq!(sized.anchor, None);
+    }
+
+    #[test]
+    fn output_layer_settings_builders_set_only_their_field() {
+        let margin = super::Margin {
+            top: 1,
+            right: 2,
+            bottom: 3,
+            left: 4,
+        };
+        let settings = super::OutputLayerSettings::default()
+            .size(2560, 40)
+            .margin(margin)
+            .anchor(super::Anchor::TOP | super::Anchor::LEFT)
+            .layer(super::Layer::Overlay)
+            .exclusive_zone(12)
+            .keyboard(super::KeyboardInteractivity::Exclusive)
+            .input_region(super::InputRegion::Empty);
+        assert_eq!(settings.size, Some((2560, 40)));
+        assert_eq!(settings.margin, Some(margin));
+        assert_eq!(settings.anchor, Some(super::Anchor::TOP | super::Anchor::LEFT));
+        assert_eq!(settings.layer, Some(super::Layer::Overlay));
+        assert_eq!(settings.exclusive_zone, Some(12));
+        assert_eq!(settings.keyboard, Some(super::KeyboardInteractivity::Exclusive));
+        assert_eq!(settings.input_region, Some(super::InputRegion::Empty));
+    }
+
+    #[test]
+    fn input_region_rect_helper_builds_one_rectangle() {
+        assert_eq!(
+            super::InputRegion::rect(10, 20, 300, 40),
+            super::InputRegion::Rects(vec![super::InputRect::new(10, 20, 300, 40)])
+        );
+        assert_eq!(super::InputRegion::default(), super::InputRegion::All);
     }
 
     #[test]

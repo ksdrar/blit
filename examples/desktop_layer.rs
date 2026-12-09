@@ -3,8 +3,8 @@ mod common;
 
 use blit_desktop::{
     layer::{
-        Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerConfig, LayerOutput, Margin, OutputLayerSettings,
-        OutputSelector, run_layer,
+        Anchor as LayerAnchor, InputRegion, KeyboardInteractivity, Layer, LayerConfig, LayerOutput, Margin,
+        OutputLayerSettings, OutputSelector, run_layer,
     },
     wgpu::{self, AlphaPreference},
 };
@@ -28,6 +28,7 @@ fn main() {
         exclusive_zone: 0,
         margin: Margin::default(),
         keyboard: KeyboardInteractivity::Exclusive,
+        input_region: InputRegion::All,
         output: OutputSelector::Default,
     })
     .unwrap();
