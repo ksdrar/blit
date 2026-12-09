@@ -3,9 +3,7 @@ use smithay_client_toolkit::{
     shell::wlr_layer::{Anchor as SctkAnchor, KeyboardInteractivity as SctkKeyboard, Layer as SctkLayer, LayerSurface},
 };
 
-use crate::RunError;
-
-use super::{Anchor, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin, size_error};
+use super::{Anchor, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin, validate_size};
 
 pub(super) fn sctk_layer(layer: Layer) -> SctkLayer {
     match layer {
@@ -73,41 +71,29 @@ impl SurfaceState {
     }
 
     /// merges overrides into the stored state, validating the resulting size
-    pub(crate) fn apply_overrides(&mut self, overrides: LayerOverrides, output: Option<&str>) -> Result<(), RunError> {
+    pub(crate) fn apply_overrides(&mut self, overrides: LayerOverrides, output: Option<&str>) {
         if let Some((width, height)) = overrides.size {
-            if let Some(message) = size_error((width, height), self.anchor, output) {
-                return Err(RunError::InvalidLayerConfig(message));
-            }
+            validate_size((width, height), self.anchor, output);
             self.requested = (width, height);
         }
         if let Some(margin) = overrides.margin {
             self.margin = margin;
         }
-        Ok(())
     }
 }
 
 impl Request {
-    fn apply(
-        self,
-        state: &mut SurfaceState,
-        layer: Option<&LayerSurface>,
-        output: Option<&str>,
-    ) -> Result<(), RunError> {
+    fn apply(self, state: &mut SurfaceState, layer: Option<&LayerSurface>, output: Option<&str>) {
         match self {
             Self::SetSize(width, height) => {
-                if let Some(message) = size_error((width, height), state.anchor, output) {
-                    return Err(RunError::InvalidLayerConfig(message));
-                }
+                validate_size((width, height), state.anchor, output);
                 state.requested = (width, height);
                 if let Some(layer) = layer {
                     layer.set_size(width, height);
                 }
             }
             Self::SetAnchor(next) => {
-                if let Some(message) = size_error(state.requested, next, output) {
-                    return Err(RunError::InvalidLayerConfig(message));
-                }
+                validate_size(state.requested, next, output);
                 state.anchor = next;
                 if let Some(layer) = layer {
                     layer.set_anchor(SctkAnchor::from_bits_truncate(next.bits()));
@@ -138,7 +124,6 @@ impl Request {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -177,15 +162,27 @@ pub(crate) enum Visibility {
 
 /// queues runtime changes to a layer surface
 ///
-/// requests are applied by the driver on its next iteration
+/// requests are applied by the driver on its next iteration. an invalid size or anchor panics
+/// when it is applied, since the compositor would reject the surface anyway
 ///
 /// Not `Send`: it may hold a [`show_with`](Self::show_with) closure that is not `Send`, and it
 /// is only reachable from the application on the event-loop thread.
-#[derive(Default)]
 pub struct LayerControl {
     requests: Vec<Request>,
     visibility: Option<Visibility>,
     output: Option<LayerOutput>,
+    scale: f32,
+}
+
+impl Default for LayerControl {
+    fn default() -> Self {
+        Self {
+            requests: Vec::new(),
+            visibility: None,
+            output: None,
+            scale: 1.0,
+        }
+    }
 }
 
 impl LayerControl {
@@ -257,6 +254,15 @@ impl LayerControl {
         self.output.as_ref()
     }
 
+    /// the scale the surface renders at: the fractional scale once the compositor has sent one,
+    /// otherwise the integer output scale
+    ///
+    /// the driver keeps this current, so it may change between frames when the compositor
+    /// reports a new preferred scale
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub(crate) fn take(&mut self) -> (Vec<Request>, Option<Visibility>) {
         (std::mem::take(&mut self.requests), self.visibility.take())
     }
@@ -268,23 +274,23 @@ pub(crate) fn drain(
     layer: Option<&LayerSurface>,
     state: &mut SurfaceState,
     output: Option<&LayerOutput>,
-) -> Result<Option<Visibility>, RunError> {
-    let Some(control) = control else {
-        return Ok(None);
-    };
+    scale: f32,
+) -> Option<Visibility> {
+    let control = control?;
     if control.output.as_ref() != output {
         control.output = output.cloned();
     }
+    control.scale = scale;
     let output_name = output.and_then(|output| output.name.as_deref());
     let (requests, visibility) = control.take();
     let had_requests = !requests.is_empty();
     for request in requests {
-        request.apply(state, layer, output_name)?;
+        request.apply(state, layer, output_name);
     }
     if had_requests && let Some(layer) = layer {
         layer.commit();
     }
-    Ok(visibility)
+    visibility
 }
 
 #[cfg(test)]
@@ -323,24 +329,21 @@ mod tests {
             bottom: 3,
             left: 4,
         };
-        state
-            .apply_overrides(LayerOverrides::new().size(200, 30).margin(margin), None)
-            .unwrap();
+        state.apply_overrides(LayerOverrides::new().size(200, 30).margin(margin), None);
         assert_eq!(state.requested, (200, 30));
         assert_eq!(state.margin, margin);
 
         // a later override only changes what it names
-        state.apply_overrides(LayerOverrides::new().size(50, 5), None).unwrap();
+        state.apply_overrides(LayerOverrides::new().size(50, 5), None);
         assert_eq!(state.requested, (50, 5));
         assert_eq!(state.margin, margin);
     }
 
     #[test]
-    fn overrides_reject_an_invalid_size_for_the_anchor() {
+    #[should_panic(expected = "both LEFT and RIGHT anchors are not set")]
+    fn overrides_panic_on_an_invalid_size_for_the_anchor() {
         let mut state = state();
-        let error = state.apply_overrides(LayerOverrides::new().size(0, 10), None);
-        assert!(error.is_err());
-        assert_eq!(state.requested, (100, 20));
+        state.apply_overrides(LayerOverrides::new().size(0, 10), None);
     }
 
     #[test]
@@ -363,11 +366,18 @@ mod tests {
         let mut control = LayerControl::default();
         let mut state = state();
         let output = output();
-        let visibility = drain(Some(&mut control), None, &mut state, Some(&output)).unwrap();
+        let visibility = drain(Some(&mut control), None, &mut state, Some(&output), 1.5);
         assert!(visibility.is_none());
         assert_eq!(control.output(), Some(&output));
-        drain(Some(&mut control), None, &mut state, None).unwrap();
+        assert_eq!(control.scale(), 1.5);
+        drain(Some(&mut control), None, &mut state, None, 2.0);
         assert!(control.output().is_none());
+        assert_eq!(control.scale(), 2.0);
+    }
+
+    #[test]
+    fn scale_is_one_before_the_first_drain() {
+        assert_eq!(LayerControl::default().scale(), 1.0);
     }
 
     #[test]

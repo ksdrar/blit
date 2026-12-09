@@ -4,6 +4,8 @@
 
 use std::{ops::BitOr, time::Duration};
 
+use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
+
 use crate::{Application, RunError};
 
 mod control;
@@ -52,6 +54,26 @@ pub(super) fn validate_size(size: (u32, u32), anchor: Anchor, output: Option<&st
     if let Some(message) = size_error(size, anchor, output) {
         panic!("{message}");
     }
+}
+
+/// the size of the current mode in device pixels; a 90 or 270 degree transform swaps the axes
+fn pixel_size(mode: Option<(i32, i32)>, transform: Transform) -> (i32, i32) {
+    let Some((width, height)) = mode else {
+        return (0, 0);
+    };
+    match transform {
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => (height, width),
+        _ => (width, height),
+    }
+}
+
+/// the logical size for an output whose compositor does not report one; `None` without a mode
+fn logical_from_pixels(pixels: (i32, i32), scale: i32) -> Option<(i32, i32)> {
+    if pixels.0 <= 0 || pixels.1 <= 0 {
+        return None;
+    }
+    let scale = scale.max(1);
+    Some((pixels.0 / scale, pixels.1 / scale))
 }
 
 /// the z depth of a layer surface
@@ -131,18 +153,26 @@ pub enum OutputSelector {
 pub struct LayerOutput {
     pub name: Option<String>,
     pub description: String,
+    /// the current mode in device pixels, with width and height swapped for a rotated output
     pub physical_size: (i32, i32),
+    /// the compositor's logical size, or the pixel size divided by the scale when it isn't reported
     pub logical_size: Option<(i32, i32)>,
     pub scale: i32,
 }
 
 impl LayerOutput {
     pub(super) fn from_info(info: smithay_client_toolkit::output::OutputInfo) -> Self {
+        let physical_size = pixel_size(
+            info.modes.iter().find(|mode| mode.current).map(|mode| mode.dimensions),
+            info.transform,
+        );
         Self {
             name: info.name,
             description: info.description.unwrap_or_default(),
-            physical_size: info.physical_size,
-            logical_size: info.logical_size,
+            physical_size,
+            logical_size: info
+                .logical_size
+                .or_else(|| logical_from_pixels(physical_size, info.scale_factor)),
             scale: info.scale_factor,
         }
     }
@@ -194,7 +224,8 @@ impl<C> LayerWindow<C> {
 /// `make_context` is called once with the output before the surface is created. It returns a
 /// [`LayerWindow`], so the context, size and margin can be chosen per output. Unlike
 /// [`LayerMultiConfig::make_context`] it is `FnOnce`, because a single-window session creates
-/// one window; reconnected outputs reuse the recycled context.
+/// one window. A reconnected output reuses the recycled context and keeps the layer settings its
+/// surface had when it closed.
 ///
 /// For [`OutputSelector::Default`] the compositor only reports the chosen output after the
 /// surface is mapped, so the factory receives a fallback. The last known output is not kept:
@@ -267,7 +298,8 @@ pub struct LayerMultiConfig<F> {
     pub margin: Margin,
     pub keyboard: KeyboardInteractivity,
     pub output: OutputSelector,
-    /// called once per output, including outputs connected while running; may override the size
+    /// called once per output, including outputs connected while running and reconnected outputs;
+    /// may override the size
     pub make_context: F,
 }
 
@@ -345,7 +377,8 @@ where
 /// runs one layer surface per selected output until the session ends
 ///
 /// outputs may disconnect and reconnect; a surface is created again for each output that
-/// comes back
+/// comes back, with the layer settings it had when it closed. `make_context` runs again and its
+/// size and margin overrides are applied on top of those settings
 pub fn run_layer_multi<A, F>(config: LayerMultiConfig<F>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
@@ -424,6 +457,26 @@ mod tests {
         let window = super::LayerWindow::new(()).margin(margin);
         assert_eq!(window.margin, Some(margin));
         assert_eq!(super::LayerWindow::new(()).margin, None);
+    }
+
+    #[test]
+    fn pixel_size_swaps_axes_for_a_rotated_output() {
+        use smithay_client_toolkit::reexports::client::protocol::wl_output::Transform;
+        assert_eq!(super::pixel_size(Some((1920, 1080)), Transform::Normal), (1920, 1080));
+        assert_eq!(super::pixel_size(Some((1920, 1080)), Transform::_90), (1080, 1920));
+        assert_eq!(
+            super::pixel_size(Some((1920, 1080)), Transform::Flipped270),
+            (1080, 1920)
+        );
+        assert_eq!(super::pixel_size(Some((1920, 1080)), Transform::_180), (1920, 1080));
+        assert_eq!(super::pixel_size(None, Transform::Normal), (0, 0));
+    }
+
+    #[test]
+    fn logical_size_falls_back_to_pixels_divided_by_scale() {
+        assert_eq!(super::logical_from_pixels((3840, 2160), 2), Some((1920, 1080)));
+        assert_eq!(super::logical_from_pixels((1920, 1080), 0), Some((1920, 1080)));
+        assert_eq!(super::logical_from_pixels((0, 0), 1), None);
     }
 
     #[test]

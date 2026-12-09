@@ -86,6 +86,17 @@ pub(super) struct Window<A: LayerApp> {
     pub(super) generation: u64,
 }
 
+impl<A: LayerApp> Window<A> {
+    fn surface_scale(&self, buffer_scale_supported: bool) -> f32 {
+        effective_scale(
+            self.fractional_scale,
+            self.viewport.is_some(),
+            self.scale,
+            buffer_scale_supported,
+        )
+    }
+}
+
 /// where layer contexts come from: one for the single-window entry point, a factory for multi
 pub(super) enum ContextSource<C> {
     Single(Option<C>),
@@ -140,6 +151,10 @@ pub(crate) struct Inner<A: LayerApp> {
     pending_factory: Option<Box<dyn FnOnce(&LayerOutput) -> LayerWindow<A::Context>>>,
     // recycled single-window contexts, reused when a reconnected output creates a window again
     spare_contexts: Vec<A::Context>,
+    // surfaces from a wl_compositor older than version 3 cannot set a buffer scale
+    buffer_scale_supported: bool,
+    // layer settings of outputs whose surface closed, restored when the output comes back
+    retained: HashMap<String, control::SurfaceState>,
     multi: bool,
     // outputs are enumerated once after the first dispatch, when sctk has their info
     outputs_checked: bool,
@@ -151,6 +166,17 @@ pub(crate) struct Inner<A: LayerApp> {
 fn buffer_scale(scale: i32, fractional: bool, has_viewport: bool) -> i32 {
     let scale = scale.max(1);
     if fractional && has_viewport { 1 } else { scale }
+}
+
+/// the scale a surface renders at, given what the compositor can apply: a viewport maps the buffer
+/// to the logical size, so it takes the fractional scale when known; without one, the integer
+/// scale needs wl_surface.set_buffer_scale, and without that the buffer is logical size
+fn effective_scale(fractional: Option<f32>, has_viewport: bool, scale: i32, buffer_scale_supported: bool) -> f32 {
+    match (fractional, has_viewport) {
+        (Some(fractional), true) => fractional,
+        _ if has_viewport || buffer_scale_supported => scale.max(1) as f32,
+        _ => 1.0,
+    }
 }
 
 /// the shorter of the next app deadline and the caller's timeout; `None` means no limit
@@ -249,6 +275,7 @@ impl<A: LayerApp> State<A> {
             .map_err(|error| RunError::Wayland(error.to_string()))?;
 
         let selector = settings.output.clone();
+        let buffer_scale_supported = compositor.wl_compositor().version() >= 3;
         let mut inner = Inner {
             conn,
             shared_clipboard: None,
@@ -285,6 +312,8 @@ impl<A: LayerApp> State<A> {
             contexts,
             pending_factory,
             spare_contexts: Vec::new(),
+            buffer_scale_supported,
+            retained: HashMap::new(),
             multi,
             outputs_checked: false,
             next_generation: 1,
@@ -436,14 +465,26 @@ impl<A: LayerApp> Inner<A> {
             desktop.graphics.register_profiler(&mut desktop.profiler);
             stages
         };
-        let size = size_override.unwrap_or(settings.size);
-        validate_size(size, settings.anchor, layer_output.name.as_deref());
-
-        let mut surface_state = control::SurfaceState::new(&settings);
-        surface_state.requested = size;
+        let name = layer_output.name.as_deref();
+        let mut surface_state = match layer_output.name.as_ref().and_then(|key| self.retained.remove(key)) {
+            Some(retained) => control::SurfaceState {
+                visible: true,
+                ..retained
+            },
+            None => {
+                let mut fresh = control::SurfaceState::new(&settings);
+                fresh.requested = settings.size;
+                fresh
+            }
+        };
+        if let Some(size) = size_override {
+            validate_size(size, surface_state.anchor, name);
+            surface_state.requested = size;
+        }
         if let Some(margin) = margin_override {
             surface_state.margin = margin;
         }
+        validate_size(surface_state.requested, surface_state.anchor, name);
 
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
@@ -528,6 +569,11 @@ impl<A: LayerApp> Inner<A> {
                 window.host.is_some(),
                 window.layer.as_ref().map(|layer| layer.wl_surface().id())
             );
+        }
+        if let Some(name) = window.output_name.clone()
+            && !matches!(self.selector, OutputSelector::Default)
+        {
+            self.retained.insert(name, window.surface);
         }
         // a single-window session keeps its context so a reconnected output can create a window
         // again; multi sessions release everything belonging to this surface
@@ -668,7 +714,7 @@ impl<A: LayerApp> Inner<A> {
             eprintln!("configured {width}x{height}");
         }
         window.logical_size = (width, height);
-        let scale = window.fractional_scale.unwrap_or(window.scale.max(1) as f32);
+        let scale = window.surface_scale(self.buffer_scale_supported);
         let size = PhysicalSize::new(
             (width as f32 * scale).round() as u32,
             (height as f32 * scale).round() as u32,
@@ -719,7 +765,7 @@ impl<A: LayerApp> Inner<A> {
                     .unwrap_or_else(LayerOutput::fallback)
             };
             let overrides = show(&info);
-            window.surface.apply_overrides(overrides, info.name.as_deref())?;
+            window.surface.apply_overrides(overrides, info.name.as_deref());
             if let Some(size) = overrides.size {
                 override_size = Some(size);
             }
@@ -742,7 +788,7 @@ impl<A: LayerApp> Inner<A> {
             eprintln!("configured {width}x{height}");
         }
         window.logical_size = (width, height);
-        let scale = window.fractional_scale.unwrap_or(window.scale.max(1) as f32);
+        let scale = window.surface_scale(self.buffer_scale_supported);
         let size = PhysicalSize::new(
             (width as f32 * scale).round() as u32,
             (height as f32 * scale).round() as u32,
@@ -816,7 +862,7 @@ impl<A: LayerApp> Inner<A> {
         let Some(window) = self.windows[slot].as_mut() else {
             return Ok(());
         };
-        let scale = window.fractional_scale.unwrap_or(window.scale.max(1) as f32);
+        let scale = window.surface_scale(self.buffer_scale_supported);
         let (width, height) = window.logical_size;
         // a preferred-scale event can arrive before the first configure, while the requested
         // size is still (0, 0). wp_viewport.set_destination rejects zero dimensions, so wait
@@ -995,6 +1041,7 @@ impl<A: LayerApp> Inner<A> {
             let Some(window) = self.windows[slot].as_mut() else {
                 continue;
             };
+            let scale = window.surface_scale(self.buffer_scale_supported);
             // a hidden window reports no output; Default also has none until it is mapped
             let output = if !window.surface.visible || (default && window.output.is_none()) {
                 None
@@ -1002,7 +1049,7 @@ impl<A: LayerApp> Inner<A> {
                 Some(&window.output_info)
             };
             let control = window.core.as_mut().and_then(Core::layer_control_mut);
-            let visibility = control::drain(control, window.layer.as_ref(), &mut window.surface, output)?;
+            let visibility = control::drain(control, window.layer.as_ref(), &mut window.surface, output, scale);
             match visibility {
                 Some(control::Visibility::Hide) if window.surface.visible => {
                     actions.push((slot, Action::Hide));
@@ -1378,7 +1425,8 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: LayerApp> Inner<A>);
 #[cfg(test)]
 mod tests {
     use super::{
-        OutputSelector, buffer_scale, resolve_configure_size, resolve_override_size, selector_matches, wait_time,
+        OutputSelector, buffer_scale, effective_scale, resolve_configure_size, resolve_override_size, selector_matches,
+        wait_time,
     };
     use std::time::Duration;
 
@@ -1426,6 +1474,22 @@ mod tests {
         assert_eq!(buffer_scale(2, true, false), 2);
         assert_eq!(buffer_scale(2, false, true), 2);
         assert_eq!(buffer_scale(0, false, false), 1);
+    }
+
+    #[test]
+    fn effective_scale_uses_the_fraction_only_with_a_viewport() {
+        assert_eq!(effective_scale(Some(1.5), true, 2, true), 1.5);
+        assert_eq!(effective_scale(Some(1.5), true, 2, false), 1.5);
+        assert_eq!(effective_scale(Some(1.5), false, 2, true), 2.0);
+        assert_eq!(effective_scale(None, true, 2, false), 2.0);
+        assert_eq!(effective_scale(None, false, 0, true), 1.0);
+    }
+
+    #[test]
+    fn effective_scale_without_a_viewport_needs_buffer_scale() {
+        assert_eq!(effective_scale(None, false, 2, true), 2.0);
+        assert_eq!(effective_scale(None, false, 2, false), 1.0);
+        assert_eq!(effective_scale(Some(1.5), false, 2, false), 1.0);
     }
 
     #[test]
