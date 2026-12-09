@@ -41,9 +41,7 @@ use smithay_client_toolkit::{
 };
 use winit::dpi::PhysicalSize;
 
-use super::{
-    LayerApp, LayerOutput, LayerSettings, LayerWindow, OutputSelector, control, host::LayerHost, validate_size,
-};
+use super::{LayerApp, LayerOutput, LayerSettings, OutputLayerSettings, OutputSelector, control, host::LayerHost};
 use crate::{
     EventLoopProxy, GraphicsBackend, RunError, SurfaceHost,
     core::{Core, Flow, Stages, Wake},
@@ -81,6 +79,7 @@ pub(super) struct Window<A: LayerApp> {
     // runs once when a hidden window is shown again
     pub(super) pending_show: Option<control::ShowWith>,
     pub(super) first_configure: bool,
+    pub(super) phase: SurfacePhase,
     pub(super) axis_active: bool,
     // identifies this window instance while its slot may be reused
     pub(super) generation: u64,
@@ -97,10 +96,27 @@ impl<A: LayerApp> Window<A> {
     }
 }
 
-/// where layer contexts come from: one for the single-window entry point, a factory for multi
+/// where a session's contexts and output settings come from; a single window calls each of its
+/// functions once, multi calls them for every output
 pub(super) enum ContextSource<C> {
-    Single(Option<C>),
-    Multi(Box<dyn FnMut(&LayerOutput) -> LayerWindow<C>>),
+    Single {
+        make_context: Option<Box<dyn FnOnce() -> C>>,
+        output_settings: Option<Box<dyn FnOnce(&LayerOutput) -> OutputLayerSettings>>,
+    },
+    Multi {
+        make_context: Box<dyn FnMut(&LayerOutput) -> C>,
+        output_settings: Box<dyn FnMut(&LayerOutput) -> OutputLayerSettings>,
+    },
+}
+
+/// where a layer surface is in its setup; only a ready surface runs the application
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SurfacePhase {
+    /// a placeholder waiting for its output; only blank frames are presented
+    AwaitingOutput,
+    /// the output settings are committed and the compositor's configure for them is pending
+    Settling,
+    Ready,
 }
 
 /// state reached from wayland callbacks and calloop sources
@@ -147,8 +163,6 @@ pub(crate) struct Inner<A: LayerApp> {
     settings: LayerSettings,
     selector: OutputSelector,
     contexts: ContextSource<A::Context>,
-    // the single-window context factory, consumed when the first window is created
-    pending_factory: Option<Box<dyn FnOnce(&LayerOutput) -> LayerWindow<A::Context>>>,
     // recycled single-window contexts, reused when a reconnected output creates a window again
     spare_contexts: Vec<A::Context>,
     // surfaces from a wl_compositor older than version 3 cannot set a buffer scale
@@ -233,12 +247,7 @@ fn resolve_configure_size(new_size: (u32, u32), requested: (u32, u32), logical: 
 }
 
 impl<A: LayerApp> State<A> {
-    pub fn new(
-        settings: LayerSettings,
-        contexts: ContextSource<A::Context>,
-        multi: bool,
-        pending_factory: Option<Box<dyn FnOnce(&LayerOutput) -> LayerWindow<A::Context>>>,
-    ) -> Result<Self, RunError> {
+    pub fn new(settings: LayerSettings, contexts: ContextSource<A::Context>, multi: bool) -> Result<Self, RunError> {
         let conn = Connection::connect_to_env().map_err(|error| RunError::Wayland(error.to_string()))?;
         let (globals, event_queue) =
             registry_queue_init(&conn).map_err(|error| RunError::Wayland(error.to_string()))?;
@@ -310,7 +319,6 @@ impl<A: LayerApp> State<A> {
             settings,
             selector,
             contexts,
-            pending_factory,
             spare_contexts: Vec::new(),
             buffer_scale_supported,
             retained: HashMap::new(),
@@ -336,7 +344,7 @@ impl<A: LayerApp> State<A> {
         }
         let mut wake: Option<Duration> = None;
         for window in self.inner.windows.iter().flatten() {
-            if !window.host.as_ref().is_some_and(|host| host.can_present()) {
+            if window.phase != SurfacePhase::Ready || !window.host.as_ref().is_some_and(|host| host.can_present()) {
                 continue;
             }
             match window.core.as_ref().map(Core::next_wake) {
@@ -418,6 +426,45 @@ impl<A: LayerApp> Inner<A> {
         Ok(())
     }
 
+    /// the settings for an output's layer; a single window calls its function once
+    fn output_settings(&mut self, output: &LayerOutput) -> OutputLayerSettings {
+        match &mut self.contexts {
+            ContextSource::Single { output_settings, .. } => output_settings
+                .take()
+                .map_or_else(OutputLayerSettings::default, |settings| settings(output)),
+            ContextSource::Multi { output_settings, .. } => output_settings(output),
+        }
+    }
+
+    /// applies the output's settings to a placeholder once the compositor has placed it there
+    fn place_window(&mut self, slot: usize) {
+        let Some(window) = self.windows[slot].as_ref() else {
+            return;
+        };
+        let output = window.output_info.clone();
+        let overrides = self.output_settings(&output);
+        let Some(window) = self.windows[slot].as_mut() else {
+            return;
+        };
+        let previous = window.surface.requested;
+        window.surface =
+            control::SurfaceState::new(&self.settings).with_output_settings(overrides, output.name.as_deref());
+        if let Some(layer) = &window.layer {
+            window.surface.apply(layer);
+            layer.commit();
+        }
+        window.phase = if window.surface.requested == previous {
+            SurfacePhase::Ready
+        } else {
+            SurfacePhase::Settling
+        };
+        if window.phase == SurfacePhase::Ready
+            && let Some(core) = &mut window.core
+        {
+            core.request_redraw();
+        }
+    }
+
     fn create_window(&mut self, output: Option<wl_output::WlOutput>) {
         // single mode keeps at most one live window, but a closed one may be recreated on hotplug
         if !self.multi && self.windows.iter().flatten().next().is_some() {
@@ -437,23 +484,15 @@ impl<A: LayerApp> Inner<A> {
             eprintln!("[layer-trace] create_window output={:?}", layer_output.name);
         }
         let settings = self.settings.clone();
-        let LayerWindow {
-            mut context,
-            size: size_override,
-            margin: margin_override,
-        } = match &mut self.contexts {
-            ContextSource::Single(context) => {
-                if let Some(context) = context.take().or_else(|| self.spare_contexts.pop()) {
-                    LayerWindow::new(context)
-                } else if let Some(factory) = self.pending_factory.take() {
-                    // the output is only known here for an explicit selector; Default gets a
-                    // fallback until wl_surface.enter reports the compositor's choice after mapping
-                    factory(&layer_output)
-                } else {
-                    return;
-                }
-            }
-            ContextSource::Multi(factory) => factory(&layer_output),
+        let mut context = match &mut self.contexts {
+            ContextSource::Single { make_context, .. } => match self.spare_contexts.pop() {
+                Some(context) => context,
+                None => match make_context.take() {
+                    Some(make_context) => make_context(),
+                    None => return,
+                },
+            },
+            ContextSource::Multi { make_context, .. } => make_context(&layer_output),
         };
         let stages = {
             let desktop = context.as_mut();
@@ -466,31 +505,25 @@ impl<A: LayerApp> Inner<A> {
             stages
         };
         let name = layer_output.name.as_deref();
-        let mut surface_state = match layer_output.name.as_ref().and_then(|key| self.retained.remove(key)) {
-            Some(retained) => control::SurfaceState {
-                visible: true,
-                ..retained
-            },
-            None => {
-                let mut fresh = control::SurfaceState::new(&settings);
-                fresh.requested = settings.size;
-                fresh
-            }
+        let (surface_state, phase) = if output.is_none() {
+            (control::SurfaceState::placeholder(), SurfacePhase::AwaitingOutput)
+        } else {
+            let base = match layer_output.name.as_ref().and_then(|key| self.retained.remove(key)) {
+                Some(retained) => control::SurfaceState {
+                    visible: true,
+                    ..retained
+                },
+                None => control::SurfaceState::new(&settings),
+            };
+            let overrides = self.output_settings(&layer_output);
+            (base.with_output_settings(overrides, name), SurfacePhase::Ready)
         };
-        if let Some(size) = size_override {
-            validate_size(size, surface_state.anchor, name);
-            surface_state.requested = size;
-        }
-        if let Some(margin) = margin_override {
-            surface_state.margin = margin;
-        }
-        validate_size(surface_state.requested, surface_state.anchor, name);
 
         let surface = self.compositor.create_surface(&self.qh);
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
-            control::sctk_layer(settings.layer),
+            control::sctk_layer(surface_state.layer),
             Some(settings.namespace.clone()),
             output.as_ref(),
         );
@@ -544,6 +577,7 @@ impl<A: LayerApp> Inner<A> {
             fractional_scale: None,
             logical_size: (0, 0),
             surface: surface_state,
+            phase,
             pending_show: None,
             first_configure: true,
             axis_active: false,
@@ -578,7 +612,7 @@ impl<A: LayerApp> Inner<A> {
         // a single-window session keeps its context so a reconnected output can create a window
         // again; multi sessions release everything belonging to this surface
         let recycle =
-            matches!(&self.contexts, ContextSource::Single(_)) && !matches!(self.selector, OutputSelector::Default);
+            matches!(&self.contexts, ContextSource::Single { .. }) && !matches!(self.selector, OutputSelector::Default);
         let (core, context) = (window.core, window.context);
         if recycle {
             let recycled = match core {
@@ -706,6 +740,9 @@ impl<A: LayerApp> Inner<A> {
         let Some(layer) = window.layer.as_ref() else {
             return Ok(());
         };
+        if window.phase == SurfacePhase::Settling {
+            window.phase = SurfacePhase::Ready;
+        }
         let (width, height) = resolve_configure_size(configure.new_size, window.surface.requested, window.logical_size);
         if width == 0 || height == 0 {
             return Ok(());
@@ -1079,6 +1116,15 @@ impl<A: LayerApp> Inner<A> {
                 continue;
             };
             let can_present = window.host.as_ref().is_some_and(|host| host.can_present());
+            if window.phase != SurfacePhase::Ready {
+                if window.phase == SurfacePhase::AwaitingOutput
+                    && can_present
+                    && let Some(core) = &mut window.core
+                {
+                    core.present_blank()?;
+                }
+                continue;
+            }
             if can_present {
                 let redraw = window.host.as_ref().is_some_and(|host| host.take_redraw());
                 if (redraw
@@ -1193,6 +1239,12 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
         }
         if !default {
             self.output_slots.insert(output.id(), slot);
+        }
+        if self.windows[slot]
+            .as_ref()
+            .is_some_and(|window| window.phase == SurfacePhase::AwaitingOutput)
+        {
+            self.place_window(slot);
         }
     }
 

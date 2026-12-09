@@ -188,50 +188,34 @@ impl LayerOutput {
     }
 }
 
-/// one window created by a context factory
+/// layer settings for one output
 ///
-/// a `None` size or margin inherits the corresponding field of [`LayerConfig`] or
-/// [`LayerMultiConfig`]; use [`LayerWindow::size`] and [`LayerWindow::margin`] to override
-/// them for a specific output
-pub struct LayerWindow<C> {
-    pub context: C,
+/// a `Some` field replaces the matching value from [`LayerConfig`] or [`LayerMultiConfig`];
+/// `OutputLayerSettings::default()` changes nothing
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OutputLayerSettings {
     pub size: Option<(u32, u32)>,
     pub margin: Option<Margin>,
-}
-
-impl<C> LayerWindow<C> {
-    pub fn new(context: C) -> Self {
-        Self {
-            context,
-            size: None,
-            margin: None,
-        }
-    }
-
-    pub fn size(mut self, width: u32, height: u32) -> Self {
-        self.size = Some((width, height));
-        self
-    }
-
-    pub fn margin(mut self, margin: Margin) -> Self {
-        self.margin = Some(margin);
-        self
-    }
+    pub anchor: Option<Anchor>,
+    pub layer: Option<Layer>,
+    pub exclusive_zone: Option<i32>,
+    pub keyboard: Option<KeyboardInteractivity>,
 }
 
 /// settings for a single layer surface
 ///
-/// `make_context` is called once with the output before the surface is created. It returns a
-/// [`LayerWindow`], so the context, size and margin can be chosen per output. Unlike
-/// [`LayerMultiConfig::make_context`] it is `FnOnce`, because a single-window session creates
-/// one window. A reconnected output reuses the recycled context and keeps the layer settings its
-/// surface had when it closed.
+/// `make_context` creates the application context. `output_settings` receives the output the
+/// surface is placed on and returns the settings for it, applied before the first `build`. A
+/// reconnected output reuses the recycled context and keeps the layer settings its surface had
+/// when it closed.
 ///
-/// For [`OutputSelector::Default`] the compositor only reports the chosen output after the
-/// surface is mapped, so the factory receives a fallback. The last known output is not kept:
-/// use [`LayerControl::output`] from the application's build to read the final output.
-pub struct LayerConfig<F> {
+/// With [`OutputSelector::Default`] the output is not known when the surface is created, so the
+/// surface starts as a 1x1 placeholder in the top-left corner. Blank frames are presented until
+/// the compositor reports the output, then `output_settings` runs and the final size is applied.
+/// The application's first `build` runs after that, so `LayerControl::output` is set by then.
+pub struct LayerConfig<F, S> {
     pub make_context: F,
+    pub output_settings: S,
     pub namespace: String,
     pub layer: Layer,
     pub anchor: Anchor,
@@ -257,7 +241,7 @@ pub(crate) struct LayerSettings {
     pub output: OutputSelector,
 }
 
-impl<F> LayerConfig<F> {
+impl<F, S> LayerConfig<F, S> {
     fn settings(&self) -> LayerSettings {
         LayerSettings {
             namespace: self.namespace.clone(),
@@ -272,7 +256,7 @@ impl<F> LayerConfig<F> {
     }
 }
 
-impl<F> LayerMultiConfig<F> {
+impl<F, S> LayerMultiConfig<F, S> {
     fn to_settings(&self) -> LayerSettings {
         LayerSettings {
             namespace: self.namespace.clone(),
@@ -288,7 +272,7 @@ impl<F> LayerMultiConfig<F> {
 }
 
 /// settings for one or more layer surfaces, with a context created per output
-pub struct LayerMultiConfig<F> {
+pub struct LayerMultiConfig<F, S> {
     pub namespace: String,
     pub layer: Layer,
     pub anchor: Anchor,
@@ -298,9 +282,11 @@ pub struct LayerMultiConfig<F> {
     pub margin: Margin,
     pub keyboard: KeyboardInteractivity,
     pub output: OutputSelector,
-    /// called once per output, including outputs connected while running and reconnected outputs;
-    /// may override the size
+    /// creates the context for each output, including outputs connected while running and
+    /// reconnected outputs
     pub make_context: F,
+    /// returns the settings for each output's layer, applied before the output's first `build`
+    pub output_settings: S,
 }
 
 /// owns a running layer surface and drives one event loop iteration at a time
@@ -310,9 +296,10 @@ pub struct LayerSession<A: Application<Graphics = crate::wgpu::Backend>> {
 
 impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     /// connects to the compositor and creates the layer surface
-    pub fn new<F>(config: LayerConfig<F>) -> Result<Self, RunError>
+    pub fn new<F, S>(config: LayerConfig<F, S>) -> Result<Self, RunError>
     where
-        F: FnOnce(&LayerOutput) -> LayerWindow<A::Context> + 'static,
+        F: FnOnce() -> A::Context + 'static,
+        S: FnOnce(&LayerOutput) -> OutputLayerSettings + 'static,
     {
         if !single_selector(&config.output) {
             return Err(RunError::Wayland(
@@ -323,17 +310,20 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
         Ok(Self {
             state: state::State::new(
                 settings,
-                state::ContextSource::Single(None),
+                state::ContextSource::Single {
+                    make_context: Some(Box::new(config.make_context)),
+                    output_settings: Some(Box::new(config.output_settings)),
+                },
                 false,
-                Some(Box::new(config.make_context)),
             )?,
         })
     }
 
     /// creates one layer surface per selected output
-    pub fn new_multi<F>(config: LayerMultiConfig<F>) -> Result<Self, RunError>
+    pub fn new_multi<F, S>(config: LayerMultiConfig<F, S>) -> Result<Self, RunError>
     where
-        F: FnMut(&LayerOutput) -> LayerWindow<A::Context> + 'static,
+        F: FnMut(&LayerOutput) -> A::Context + 'static,
+        S: FnMut(&LayerOutput) -> OutputLayerSettings + 'static,
     {
         if !multi_selector(&config.output) {
             return Err(RunError::Wayland(
@@ -344,9 +334,11 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
         Ok(Self {
             state: state::State::new(
                 settings,
-                state::ContextSource::Multi(Box::new(config.make_context)),
+                state::ContextSource::Multi {
+                    make_context: Box::new(config.make_context),
+                    output_settings: Box::new(config.output_settings),
+                },
                 true,
-                None,
             )?,
         })
     }
@@ -364,10 +356,11 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
 ///
 /// with `OutputSelector::Default` a compositor close also ends the session; a named output
 /// stays alive and its surface is recreated when the output reconnects
-pub fn run_layer<A, F>(config: LayerConfig<F>) -> Result<(), RunError>
+pub fn run_layer<A, F, S>(config: LayerConfig<F, S>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
-    F: FnOnce(&LayerOutput) -> LayerWindow<A::Context> + 'static,
+    F: FnOnce() -> A::Context + 'static,
+    S: FnOnce(&LayerOutput) -> OutputLayerSettings + 'static,
 {
     let mut session = LayerSession::<A>::new(config)?;
     while session.pump(None)? {}
@@ -377,12 +370,13 @@ where
 /// runs one layer surface per selected output until the session ends
 ///
 /// outputs may disconnect and reconnect; a surface is created again for each output that
-/// comes back, with the layer settings it had when it closed. `make_context` runs again and its
-/// size and margin overrides are applied on top of those settings
-pub fn run_layer_multi<A, F>(config: LayerMultiConfig<F>) -> Result<(), RunError>
+/// comes back, with the layer settings it had when it closed. `output_settings` runs again and
+/// its `Some` fields are applied on top of those settings
+pub fn run_layer_multi<A, F, S>(config: LayerMultiConfig<F, S>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
-    F: FnMut(&LayerOutput) -> LayerWindow<A::Context> + 'static,
+    F: FnMut(&LayerOutput) -> A::Context + 'static,
+    S: FnMut(&LayerOutput) -> OutputLayerSettings + 'static,
 {
     let mut session = LayerSession::<A>::new_multi(config)?;
     while session.pump(None)? {}
@@ -444,19 +438,20 @@ mod tests {
     }
 
     #[test]
-    fn layer_window_size_override() {
-        let window = super::LayerWindow::new(()).size(2560, 40);
-        assert_eq!(window.size, Some((2560, 40)));
-        assert_eq!(super::LayerWindow::new(()).size, None);
-        let margin = super::Margin {
-            top: 1,
-            right: 2,
-            bottom: 3,
-            left: 4,
+    fn output_layer_settings_default_changes_nothing() {
+        let settings = super::OutputLayerSettings::default();
+        assert_eq!(settings.size, None);
+        assert_eq!(settings.margin, None);
+        assert_eq!(settings.anchor, None);
+        assert_eq!(settings.layer, None);
+        assert_eq!(settings.exclusive_zone, None);
+        assert_eq!(settings.keyboard, None);
+        let sized = super::OutputLayerSettings {
+            size: Some((2560, 40)),
+            ..Default::default()
         };
-        let window = super::LayerWindow::new(()).margin(margin);
-        assert_eq!(window.margin, Some(margin));
-        assert_eq!(super::LayerWindow::new(()).margin, None);
+        assert_eq!(sized.size, Some((2560, 40)));
+        assert_eq!(sized.anchor, None);
     }
 
     #[test]

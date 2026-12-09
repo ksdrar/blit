@@ -438,6 +438,25 @@ impl<A: Application> Core<A> {
         }
     }
 
+    /// presents a frame without running the application, so a placeholder surface gets mapped
+    /// before its output is known
+    #[cfg(feature = "layer-shell")]
+    pub fn present_blank(&mut self) -> Result<(), RunError> {
+        let time = self.started_at.elapsed();
+        let desktop = self.context.as_mut();
+        desktop.profiler.begin_frame(time);
+        desktop.graphics.reset_frame();
+        match desktop.graphics.render(&mut desktop.profiler, self.started_at) {
+            Ok(true) => desktop.profiler.finish_frame(),
+            Ok(false) => desktop.profiler.cancel_frame(),
+            Err(error) => {
+                desktop.profiler.cancel_frame();
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn redraw(&mut self) -> Result<Flow, RunError> {
         #[cfg(feature = "layer-shell")]
         if cfg!(layer_trace) {

@@ -3,7 +3,9 @@ use smithay_client_toolkit::{
     shell::wlr_layer::{Anchor as SctkAnchor, KeyboardInteractivity as SctkKeyboard, Layer as SctkLayer, LayerSurface},
 };
 
-use super::{Anchor, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin, validate_size};
+use super::{
+    Anchor, KeyboardInteractivity, Layer, LayerOutput, LayerSettings, Margin, OutputLayerSettings, validate_size,
+};
 
 pub(super) fn sctk_layer(layer: Layer) -> SctkLayer {
     match layer {
@@ -58,6 +60,43 @@ impl SurfaceState {
             keyboard: settings.keyboard,
             visible: true,
         }
+    }
+
+    /// the 1x1 top-left surface a `Default` layer starts with until its output is known
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            anchor: Anchor::TOP | Anchor::LEFT,
+            requested: (1, 1),
+            margin: Margin::default(),
+            exclusive_zone: 0,
+            layer: Layer::Background,
+            keyboard: KeyboardInteractivity::None,
+            visible: true,
+        }
+    }
+
+    /// applies an output's settings over this state, validating the result for the output
+    pub(crate) fn with_output_settings(mut self, settings: OutputLayerSettings, output: Option<&str>) -> Self {
+        if let Some(size) = settings.size {
+            self.requested = size;
+        }
+        if let Some(margin) = settings.margin {
+            self.margin = margin;
+        }
+        if let Some(anchor) = settings.anchor {
+            self.anchor = anchor;
+        }
+        if let Some(layer) = settings.layer {
+            self.layer = layer;
+        }
+        if let Some(zone) = settings.exclusive_zone {
+            self.exclusive_zone = zone;
+        }
+        if let Some(keyboard) = settings.keyboard {
+            self.keyboard = keyboard;
+        }
+        validate_size(self.requested, self.anchor, output);
+        self
     }
 
     /// applies every stored setting to a freshly created layer surface
@@ -296,7 +335,7 @@ pub(crate) fn drain(
 #[cfg(test)]
 mod tests {
     use super::{LayerControl, LayerOverrides, SurfaceState, Visibility, drain};
-    use crate::layer::{Anchor, KeyboardInteractivity, Layer, LayerOutput, Margin};
+    use crate::layer::{Anchor, KeyboardInteractivity, Layer, LayerOutput, Margin, OutputLayerSettings};
 
     fn state() -> SurfaceState {
         SurfaceState {
@@ -344,6 +383,42 @@ mod tests {
     fn overrides_panic_on_an_invalid_size_for_the_anchor() {
         let mut state = state();
         state.apply_overrides(LayerOverrides::new().size(0, 10), None);
+    }
+
+    #[test]
+    fn output_settings_override_only_the_fields_they_set() {
+        let base = state();
+        let margin = Margin {
+            top: 3,
+            right: 0,
+            bottom: 0,
+            left: 0,
+        };
+        let applied = base.with_output_settings(
+            OutputLayerSettings {
+                size: Some((640, 20)),
+                margin: Some(margin),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(applied.requested, (640, 20));
+        assert_eq!(applied.margin, margin);
+        assert_eq!(applied.anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(applied.exclusive_zone, 20);
+        assert_eq!(applied.layer, Layer::Top);
+    }
+
+    #[test]
+    #[should_panic(expected = "both LEFT and RIGHT anchors are not set")]
+    fn output_settings_panic_on_an_invalid_size() {
+        state().with_output_settings(
+            OutputLayerSettings {
+                size: Some((0, 10)),
+                ..Default::default()
+            },
+            None,
+        );
     }
 
     #[test]

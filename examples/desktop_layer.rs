@@ -3,7 +3,7 @@ mod common;
 
 use blit_desktop::{
     layer::{
-        Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerConfig, LayerOutput, LayerWindow, Margin,
+        Anchor as LayerAnchor, KeyboardInteractivity, Layer, LayerConfig, LayerOutput, Margin, OutputLayerSettings,
         OutputSelector, run_layer,
     },
     wgpu::{self, AlphaPreference},
@@ -17,8 +17,9 @@ fn main() {
         ..wgpu::Config::default()
     };
     let graphics = wgpu::Backend::new(text_backend(), config).alpha(AlphaPreference::PreMultiplied);
-    run_layer::<App, _>(LayerConfig {
-        make_context: |_output: &LayerOutput| LayerWindow::new(DesktopContext::new(graphics)),
+    run_layer::<App, _, _>(LayerConfig {
+        make_context: || DesktopContext::new(graphics),
+        output_settings: |_output: &LayerOutput| OutputLayerSettings::default(),
         namespace: "blit-desktop-layer".into(),
         // full-screen overlay, like the overlay mode of layer-demo
         layer: Layer::Overlay,
