@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blit::input::Input;
 use blit_executor::LocalExecutor;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
@@ -15,7 +14,6 @@ use smithay_client_toolkit::{
         calloop::{
             EventLoop, LoopHandle,
             channel::{Event as ChannelEvent, Sender, channel},
-            ping::{Ping, make_ping},
         },
         calloop_wayland_source::WaylandSource,
         client::{
@@ -140,7 +138,6 @@ pub(crate) struct Inner<A: LayerApp> {
     shared_clipboard: Option<crate::clipboard::Clipboard>,
     // keeps the channel open until every core owns a waker
     sender: Sender<(usize, u64, Event<A::Input>)>,
-    ping: Ping,
     exit: bool,
     error: Option<RunError>,
 
@@ -166,7 +163,6 @@ pub(crate) struct Inner<A: LayerApp> {
     pub(super) pointer: Option<ThemedPointer>,
     keyboard: Option<WlKeyboard>,
     touch: Option<WlTouch>,
-    pub(super) pointer_position: Option<(f64, f64)>,
     pub(super) pointer_slot: Option<usize>,
 
     registry_state: RegistryState,
@@ -268,10 +264,6 @@ impl<A: LayerApp> State<A> {
                 }
             })
             .map_err(|error| RunError::Wayland(error.to_string()))?;
-        let (ping, ping_source) = make_ping().map_err(|error| RunError::Wayland(error.to_string()))?;
-        handle
-            .insert_source(ping_source, |_, _, _: &mut Inner<A>| {})
-            .map_err(|error| RunError::Wayland(error.to_string()))?;
 
         let selector = settings.output.clone();
         let buffer_scale_supported = compositor.wl_compositor().version() >= 3;
@@ -280,7 +272,6 @@ impl<A: LayerApp> State<A> {
             conn,
             shared_clipboard: None,
             sender: sender.clone(),
-            ping,
             exit: false,
             error: None,
             loop_handle: handle.clone(),
@@ -302,7 +293,6 @@ impl<A: LayerApp> State<A> {
             pointer: None,
             keyboard: None,
             touch: None,
-            pointer_position: None,
             pointer_slot: None,
             registry_state: RegistryState::new(&globals),
             seat_state,
@@ -777,11 +767,10 @@ impl<A: LayerApp> Inner<A> {
 
     fn release_pointer(&mut self) {
         self.pointer = None;
-        self.pointer_position = None;
         if let Some(slot) = self.pointer_slot.take()
             && let Some(core) = self.window_core_mut(slot)
         {
-            core.push_input(Input::MouseLeave);
+            core.cancel_inputs();
             core.request_redraw();
         }
     }
@@ -815,12 +804,12 @@ impl<A: LayerApp> Inner<A> {
         }
         let window = self.windows[slot].as_mut().expect("window checked above");
         let layer = window.layer.as_ref().expect("layer checked above");
-        if window.phase == SurfacePhase::Settling {
-            window.phase = SurfacePhase::Ready;
-        }
         let (width, height) = resolve_configure_size(configure.new_size, window.surface.requested, window.logical_size);
         if width == 0 || height == 0 {
             return Ok(());
+        }
+        if window.phase == SurfacePhase::Settling {
+            window.phase = SurfacePhase::Ready;
         }
         window.logical_size = (width, height);
         let scale = window.surface_scale(self.buffer_scale_supported);
@@ -926,7 +915,6 @@ impl<A: LayerApp> Inner<A> {
         let host = Arc::new(LayerHost::new(
             self.conn.clone(),
             layer.wl_surface().clone(),
-            self.ping.clone(),
             request_frame,
         ));
         host.set_size(size);
@@ -1017,10 +1005,10 @@ impl<A: LayerApp> Inner<A> {
         window.fractional_scale = None;
         window.sync_fractional_scale();
         window.logical_size = (0, 0);
-        let host = window.core.as_mut().map(|core| core.detach());
+        let _host = window.core.as_mut().map(|core| core.detach());
         window.host = None;
         let layer = window.layer.take();
-        let viewport = window.viewport.take();
+        let _viewport = window.viewport.take();
         let scale_object = window.fractional_scale_object.take();
         if let Some(layer) = &layer {
             self.surface_slots.remove(&layer.wl_surface().id());
@@ -1029,11 +1017,6 @@ impl<A: LayerApp> Inner<A> {
             self.fractional_slots.remove(&scale_object.id());
         }
         self.clear_input_slots(slot);
-        // the wgpu surface is already gone, so the wayland objects can be released now
-        drop(viewport);
-        drop(scale_object);
-        drop(layer);
-        drop(host);
         Ok(())
     }
 
@@ -1231,7 +1214,6 @@ impl<A: LayerApp> Inner<A> {
                     core.suspend();
                 }
             }
-            self.shared_gpu = None;
         }
         Ok(!self.exit)
     }
@@ -1331,6 +1313,7 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
             && window.output.as_ref().is_some_and(|current| current == output)
         {
             window.output = None;
+            window.fractional_scale = None;
             window.output_info = LayerOutput::fallback();
             window.sync_fractional_scale();
         }

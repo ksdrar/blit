@@ -239,7 +239,6 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
             };
             let ui_scale = window.core.as_ref().map_or(1.0, Core::ui_scale);
             let position = logical(event.position, ui_scale);
-            self.pointer_position = Some(event.position);
             match &event.kind {
                 PointerEventKind::Enter { .. } => {
                     self.pointer_slot = Some(slot);
@@ -262,7 +261,6 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     }
                 }
                 PointerEventKind::Leave { .. } => {
-                    self.pointer_position = None;
                     if self.pointer_slot == Some(slot) {
                         self.pointer_slot = None;
                     }

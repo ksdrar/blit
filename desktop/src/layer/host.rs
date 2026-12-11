@@ -6,10 +6,7 @@ use std::{
     },
 };
 
-use smithay_client_toolkit::reexports::{
-    calloop::ping::Ping,
-    client::{Connection, Proxy, protocol::wl_surface::WlSurface},
-};
+use smithay_client_toolkit::reexports::client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 use winit::{
     dpi::PhysicalSize,
     raw_window_handle::{
@@ -31,7 +28,6 @@ pub(crate) struct LayerHost {
     width: AtomicU32,
     height: AtomicU32,
     scale: AtomicU32,
-    ping: Ping,
     // wayland frame callbacks pace presents to the compositor's refresh rate; presenting
     // without waiting would unthrottle the render loop
     request_frame: Arc<dyn Fn() + Send + Sync>,
@@ -41,14 +37,13 @@ pub(crate) struct LayerHost {
 }
 
 impl LayerHost {
-    pub fn new(conn: Connection, surface: WlSurface, ping: Ping, request_frame: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(conn: Connection, surface: WlSurface, request_frame: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             conn,
             surface,
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             scale: AtomicU32::new(f32::to_bits(1.0)),
-            ping,
             request_frame,
             frame_pending: AtomicBool::new(false),
             // the first frame may be presented immediately
@@ -129,9 +124,7 @@ impl SurfaceHost for LayerHost {
         f32::from_bits(self.scale.load(Ordering::Relaxed)) as f64
     }
 
-    fn request_redraw(&self) {
-        self.ping.ping();
-    }
+    fn request_redraw(&self) {}
 
     fn pre_present_notify(&self) {
         if !self.frame_pending.swap(true, Ordering::AcqRel) {
