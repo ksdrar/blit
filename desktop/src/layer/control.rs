@@ -309,6 +309,10 @@ impl LayerControl {
         self.scale
     }
 
+    pub(crate) fn pending_hide(&self) -> bool {
+        matches!(self.visibility, Some(Visibility::Hide))
+    }
+
     pub(crate) fn take(&mut self) -> (Vec<Request>, Option<Visibility>) {
         (std::mem::take(&mut self.requests), self.visibility.take())
     }

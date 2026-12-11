@@ -36,6 +36,9 @@ pub(crate) struct Core<A: Application> {
     retry_at: Option<Instant>,
     occluded: bool,
     suspended: bool,
+    // whether a blank frame has been presented for the current host surface
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    blanked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +124,8 @@ impl<A: Application> Core<A> {
             retry_at: None,
             occluded: false,
             suspended: false,
+            #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+            blanked: false,
         };
         core.sync_scale();
         core.resize(size)?;
@@ -136,6 +141,7 @@ impl<A: Application> Core<A> {
     pub(crate) fn resume(&mut self) -> Result<(), RunError> {
         self.context.as_mut().graphics.resume(self.host.clone())?;
         self.sync_scale();
+        self.blanked = false;
         self.suspended = false;
         self.resize(self.host.physical_size())
     }
@@ -320,7 +326,9 @@ impl<A: Application> Core<A> {
 
     pub(crate) fn cancel_inputs(&mut self) {
         self.modifiers = Modifiers::NONE;
-        self.inputs.push(Input::Cancel);
+        if !matches!(self.inputs.last(), Some(Input::Cancel)) {
+            self.inputs.push(Input::Cancel);
+        }
     }
 
     pub(crate) fn redraw_requested(&mut self) {
@@ -441,7 +449,21 @@ impl<A: Application> Core<A> {
     /// presents a frame without running the application, so a placeholder surface gets mapped
     /// before its output is known
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    pub(crate) fn reset_blank(&mut self) {
+        self.blanked = false;
+    }
+
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    pub(crate) fn has_blanked(&self) -> bool {
+        self.blanked
+    }
+
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) fn present_blank(&mut self) -> Result<(), RunError> {
+        if self.blanked {
+            return Ok(());
+        }
         let time = self.started_at.elapsed();
         let presented = {
             let desktop = self.context.as_mut();
@@ -459,6 +481,7 @@ impl<A: Application> Core<A> {
             self.context.as_mut().profiler.finish_frame();
             self.retry_at = None;
             self.render_deferred = false;
+            self.blanked = true;
         } else {
             self.context.as_mut().profiler.cancel_frame();
             self.retry_at = self.retries_presents().then(|| Instant::now() + PRESENT_RETRY);
@@ -494,6 +517,19 @@ impl<A: Application> Core<A> {
             self.context.as_mut().profiler.cancel_frame();
             self.tree.request_frame();
             self.render_deferred = true;
+            return Ok(Flow::Continue);
+        }
+        // a hide queued during this build makes the present pointless: the surface is
+        // destroyed in the same tick, before the compositor could meaningfully show it
+        #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+        if self
+            .context
+            .as_mut()
+            .layer
+            .as_ref()
+            .is_some_and(|layer| layer.pending_hide())
+        {
+            self.context.as_mut().profiler.cancel_frame();
             return Ok(Flow::Continue);
         }
         self.tree.paint(

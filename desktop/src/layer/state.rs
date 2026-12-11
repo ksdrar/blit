@@ -42,7 +42,7 @@ use winit::dpi::PhysicalSize;
 
 use super::{LayerApp, LayerOutput, LayerSettings, LayerSettingsOverrides, OutputSelector, control, host::LayerHost};
 use crate::{
-    EventLoopProxy, RunError, TaskScope,
+    EventLoopProxy, RunError, SurfaceHost, TaskScope,
     core::{Core, Flow, Parked, Wake},
     event_loop::{Event, Waker},
 };
@@ -331,7 +331,8 @@ impl<A: LayerApp> State<A> {
             let candidate = match window.phase {
                 SurfacePhase::Ready => window.host.as_ref().is_some_and(|host| host.can_present()),
                 SurfacePhase::AwaitingOutput => {
-                    window.host.as_ref().is_some_and(|host| host.can_present()) || matches!(wake_kind, Wake::Until(_))
+                    (window.host.as_ref().is_some_and(|host| host.can_present()) && !core.has_blanked())
+                        || matches!(wake_kind, Wake::Until(_))
                 }
                 SurfacePhase::Settling => false,
             };
@@ -472,7 +473,13 @@ impl<A: LayerApp> Inner<A> {
         if merged == window.surface {
             return;
         }
+        let requested_changed = merged.requested != window.surface.requested;
         window.surface = merged;
+        if requested_changed && window.phase == SurfacePhase::Ready && window.layer.is_some() {
+            // wait for the compositor's configure for the new size instead of presenting
+            // an intermediate frame at the old size
+            window.phase = SurfacePhase::Settling;
+        }
         if let Some(layer) = &window.layer {
             window.surface.apply(layer, &self.compositor);
             layer.commit();
@@ -502,7 +509,6 @@ impl<A: LayerApp> Inner<A> {
         if window.runtime.is_none() {
             window.runtime = Some(control::SurfaceState::new(&self.settings));
         }
-        let previous = window.surface.requested;
         let visible = window.surface.visible;
         let runtime = window.runtime.clone().expect("runtime set above");
         let mut effective = runtime.clone().with_output_settings(overrides, output.name.as_deref());
@@ -517,7 +523,8 @@ impl<A: LayerApp> Inner<A> {
             window.surface.apply(layer, &self.compositor);
             layer.commit();
         }
-        window.phase = if window.surface.requested == previous {
+        // the placeholder surface was 1x1, whatever requests were recorded meanwhile
+        window.phase = if window.surface.requested == (1, 1) {
             SurfacePhase::Ready
         } else {
             SurfacePhase::Settling
@@ -817,26 +824,44 @@ impl<A: LayerApp> Inner<A> {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        if window.phase == SurfacePhase::Settling {
+        let was_settling = window.phase == SurfacePhase::Settling;
+        if was_settling {
             window.phase = SurfacePhase::Ready;
         }
-        window.logical_size = (width, height);
         let scale = window.surface_scale(self.buffer_scale_supported);
-        let size = present_size(
-            layer.wl_surface(),
-            window.viewport.as_ref(),
-            (width, height),
-            scale,
-            window.output_info.scale,
-            window.fractional_scale.is_some(),
-        );
-        if let Some(host) = &window.host {
-            host.set_size(size);
-            host.set_scale(scale);
-            host.force_present();
+        let retry_pending = window
+            .core
+            .as_ref()
+            .is_some_and(|core| matches!(core.next_wake(), Wake::Until(_)));
+        let unchanged = !retry_pending
+            && (width, height) == window.logical_size
+            && window
+                .host
+                .as_ref()
+                .is_some_and(|host| host.scale_factor() as f32 == scale);
+        if !unchanged {
+            window.logical_size = (width, height);
+            let size = present_size(
+                layer.wl_surface(),
+                window.viewport.as_ref(),
+                (width, height),
+                scale,
+                window.output_info.scale,
+                window.fractional_scale.is_some(),
+            );
+            if let Some(host) = &window.host {
+                host.set_size(size);
+                host.set_scale(scale);
+                host.force_present();
+            }
+            if let Some(core) = &mut window.core {
+                core.set_scale(scale)?;
+            }
         }
-        if let Some(core) = &mut window.core {
-            core.set_scale(scale)?;
+        if was_settling {
+            // a refresh arriving during Settling was deferred; run it now that the
+            // placement is ready (it re-enters Settling itself if size changes again)
+            self.refresh_output_settings(slot);
         }
         Ok(())
     }
@@ -993,6 +1018,19 @@ impl<A: LayerApp> Inner<A> {
         let Some(layer) = window.layer.as_ref() else {
             return Ok(());
         };
+        if let Some(host) = &window.host {
+            let expected = PhysicalSize::new(
+                (width as f32 * scale).round() as u32,
+                (height as f32 * scale).round() as u32,
+            );
+            let retry_pending = window
+                .core
+                .as_ref()
+                .is_some_and(|core| matches!(core.next_wake(), Wake::Until(_)));
+            if !retry_pending && host.scale_factor() as f32 == scale && host.physical_size() == expected {
+                return Ok(());
+            }
+        }
         let size = present_size(
             layer.wl_surface(),
             window.viewport.as_ref(),
@@ -1202,6 +1240,7 @@ impl<A: LayerApp> Inner<A> {
                 if window.phase == SurfacePhase::AwaitingOutput
                     && can_present
                     && let Some(core) = &mut window.core
+                    && !core.has_blanked()
                     && matches!(core.next_wake(), Wake::Redraw)
                 {
                     core.present_blank()?;
@@ -1364,6 +1403,9 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
                 // real frame may present until place_window runs on enter
                 window.phase = SurfacePhase::AwaitingOutput;
                 window.last_settings_output = None;
+                if let Some(core) = &mut window.core {
+                    core.reset_blank();
+                }
             }
         }
     }
