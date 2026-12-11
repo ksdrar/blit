@@ -73,6 +73,8 @@ impl<A: Application> Parked<A> {
     pub(crate) fn reset(&mut self) {
         let desktop = self.context.as_mut();
         desktop.clipboard = None;
+        desktop.layer = None;
+        desktop.window = None;
         desktop.pending_paste = None;
         desktop.paste_requested = false;
         desktop.quit = false;
@@ -161,23 +163,24 @@ impl<A: Application> Core<A> {
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) fn suspend(&mut self) {
         self.context.as_mut().graphics.suspend();
-        self.suspended = true;
-        self.render_deferred = true;
-        self.retry_at = None;
-        self.cancel_inputs();
+        self.mark_suspended();
     }
 
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) fn shutdown(&mut self) {
         self.context.as_mut().graphics.shutdown();
+        self.mark_suspended();
+    }
+
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    fn mark_suspended(&mut self) {
         self.suspended = true;
         self.render_deferred = true;
         self.retry_at = None;
         self.cancel_inputs();
     }
 
-    /// releases the surface and returns the parts a window keeps across a reconnect, keeping the
-    /// renderer so it can resume on a new host
+    /// releases the surface, keeping the renderer so it can resume on a new host
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) fn into_parts(mut self) -> Parked<A> {
         self.suspend();
@@ -266,8 +269,7 @@ impl<A: Application> Core<A> {
         };
         if let Some(scale) = scale {
             self.ui_scale = scale.clamp(0.5, 4.0);
-            let scale = self.scale();
-            self.context.as_mut().graphics.set_scale(scale);
+            self.sync_scale();
         }
     }
 
@@ -319,11 +321,6 @@ impl<A: Application> Core<A> {
     pub(crate) fn cancel_inputs(&mut self) {
         self.modifiers = Modifiers::NONE;
         self.inputs.push(Input::Cancel);
-    }
-
-    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
-    pub(crate) fn request_redraw(&self) {
-        self.host.request_redraw();
     }
 
     pub(crate) fn redraw_requested(&mut self) {
@@ -430,12 +427,11 @@ impl<A: Application> Core<A> {
             };
         }
         let now = self.started_at.elapsed();
-        if self.tree.has_pending_redraw()
-            || self.tree.next_timer_deadline().is_some_and(|deadline| deadline <= now)
-            || !self.inputs.is_empty()
+        let deadline = self.tree.next_timer_deadline();
+        if self.tree.has_pending_redraw() || deadline.is_some_and(|deadline| deadline <= now) || !self.inputs.is_empty()
         {
             Wake::Redraw
-        } else if let Some(deadline) = self.tree.next_timer_deadline() {
+        } else if let Some(deadline) = deadline {
             Wake::Until(self.started_at + deadline)
         } else {
             Wake::Idle
@@ -447,16 +443,26 @@ impl<A: Application> Core<A> {
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) fn present_blank(&mut self) -> Result<(), RunError> {
         let time = self.started_at.elapsed();
-        let desktop = self.context.as_mut();
-        desktop.profiler.begin_frame(time);
-        desktop.graphics.reset_frame();
-        match desktop.graphics.render(&mut desktop.profiler, self.started_at) {
-            Ok(true) => desktop.profiler.finish_frame(),
-            Ok(false) => desktop.profiler.cancel_frame(),
-            Err(error) => {
-                desktop.profiler.cancel_frame();
-                return Err(error.into());
+        let presented = {
+            let desktop = self.context.as_mut();
+            desktop.profiler.begin_frame(time);
+            desktop.graphics.reset_frame();
+            match desktop.graphics.render(&mut desktop.profiler, self.started_at) {
+                Ok(presented) => presented,
+                Err(error) => {
+                    desktop.profiler.cancel_frame();
+                    return Err(error.into());
+                }
             }
+        };
+        if presented {
+            self.context.as_mut().profiler.finish_frame();
+            self.retry_at = None;
+            self.render_deferred = false;
+        } else {
+            self.context.as_mut().profiler.cancel_frame();
+            self.retry_at = self.retries_presents().then(|| Instant::now() + PRESENT_RETRY);
+            self.render_deferred = true;
         }
         Ok(())
     }

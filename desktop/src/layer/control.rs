@@ -66,17 +66,9 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    /// applies the request to the given state, validating size/anchor pairs, and to the
-    /// layer surface when it is live; returns whether the state changed. drain applies each
-    /// request to both the runtime state (storage) and the effective state (live), so a
-    /// runtime request wins over output overrides until the next output refresh recomputes
-    /// the effective state from runtime plus overrides
-    fn apply(
-        &self,
-        state: &mut SurfaceState,
-        live: Option<(&LayerSurface, &CompositorState)>,
-        output: Option<&str>,
-    ) -> bool {
+    /// stores the request in the given state, without validating or sending anything live;
+    /// drain validates the final effective size/anchor pair once before applying live
+    fn store(&self, state: &mut SurfaceState) -> bool {
         fn set<T: PartialEq>(slot: &mut T, value: T) -> bool {
             if *slot == value {
                 false
@@ -86,57 +78,13 @@ impl Request {
             }
         }
         match self {
-            Self::SetSize(width, height) => {
-                validate_size((*width, *height), state.anchor, output);
-                let changed = set(&mut state.requested, (*width, *height));
-                if changed && let Some((layer, _)) = live {
-                    layer.set_size(*width, *height);
-                }
-                changed
-            }
-            Self::SetAnchor(anchor) => {
-                validate_size(state.requested, *anchor, output);
-                let changed = set(&mut state.anchor, *anchor);
-                if changed && let Some((layer, _)) = live {
-                    layer.set_anchor(SctkAnchor::from_bits_truncate(anchor.bits()));
-                }
-                changed
-            }
-            Self::SetMargin(margin) => {
-                let changed = set(&mut state.margin, *margin);
-                if changed && let Some((layer, _)) = live {
-                    layer.set_margin(margin.top, margin.right, margin.bottom, margin.left);
-                }
-                changed
-            }
-            Self::SetExclusiveZone(zone) => {
-                let changed = set(&mut state.exclusive_zone, *zone);
-                if changed && let Some((layer, _)) = live {
-                    layer.set_exclusive_zone(*zone);
-                }
-                changed
-            }
-            Self::SetLayer(layer_kind) => {
-                let changed = set(&mut state.layer, *layer_kind);
-                if changed && let Some((layer, _)) = live {
-                    layer.set_layer(sctk_layer(*layer_kind));
-                }
-                changed
-            }
-            Self::SetKeyboardInteractivity(keyboard) => {
-                let changed = set(&mut state.keyboard, *keyboard);
-                if changed && let Some((layer, _)) = live {
-                    layer.set_keyboard_interactivity(sctk_keyboard(*keyboard));
-                }
-                changed
-            }
-            Self::SetInputRegion(region) => {
-                let changed = set(&mut state.input_region, region.clone());
-                if changed && let Some((layer, compositor)) = live {
-                    apply_input_region(compositor, layer, region);
-                }
-                changed
-            }
+            Self::SetSize(width, height) => set(&mut state.requested, (*width, *height)),
+            Self::SetAnchor(anchor) => set(&mut state.anchor, *anchor),
+            Self::SetMargin(margin) => set(&mut state.margin, *margin),
+            Self::SetExclusiveZone(zone) => set(&mut state.exclusive_zone, *zone),
+            Self::SetLayer(layer_kind) => set(&mut state.layer, *layer_kind),
+            Self::SetKeyboardInteractivity(keyboard) => set(&mut state.keyboard, *keyboard),
+            Self::SetInputRegion(region) => set(&mut state.input_region, region.clone()),
         }
     }
 }
@@ -234,8 +182,12 @@ impl SurfaceState {
 
 /// queues runtime changes to a layer surface
 ///
-/// requests are applied by the driver on its next iteration. an invalid size or anchor panics
-/// when it is applied, since the compositor would reject the surface anyway
+/// requests are applied by the driver on its next iteration, as one batch: only the final
+/// size/anchor pair is validated, and an invalid pair panics when the batch is applied,
+/// since the compositor would reject the surface anyway. Visibility is a single slot: a
+/// later hide()/show()/show_with() overwrites an earlier pending one, dropping a queued
+/// show_with closure uncalled, and visibility actions run after the batch's requests,
+/// which are applied (and committed) first even if the batch then hides the window
 ///
 /// Not `Send`: it may hold a [`show_with`](Self::show_with) closure that is not `Send`, and it
 /// is only reachable from the application on the event-loop thread.
@@ -258,10 +210,15 @@ impl Default for LayerControl {
 }
 
 impl LayerControl {
+    /// sets the requested size in logical pixels; 0 on an axis lets the compositor decide
+    /// and requires both opposite anchors on that axis. Panics when applied if the resulting
+    /// size/anchor pair is invalid (see the type docs).
     pub fn set_size(&mut self, width: u32, height: u32) {
         self.requests.push(Request::SetSize(width, height));
     }
 
+    /// sets which edges the surface is anchored to. Panics when applied if it invalidates
+    /// the current size (see set_size).
     pub fn set_anchor(&mut self, anchor: Anchor) {
         self.requests.push(Request::SetAnchor(anchor));
     }
@@ -270,6 +227,9 @@ impl LayerControl {
         self.requests.push(Request::SetMargin(margin));
     }
 
+    /// sets the exclusive zone in logical pixels: compositor-side space reserved for this
+    /// surface. Values are passed through unchanged, so protocol meanings such as -1 keep
+    /// their effect.
     pub fn set_exclusive_zone(&mut self, zone: i32) {
         self.requests.push(Request::SetExclusiveZone(zone));
     }
@@ -299,14 +259,16 @@ impl LayerControl {
         }
     }
 
-    /// hides the layer window, releasing its surface and exclusive zone
+    /// hides the layer window, releasing its surface and exclusive zone. Overwrites a
+    /// pending show/show_with, dropping its closure uncalled.
     pub fn hide(&mut self) {
         self.visibility = Some(Visibility::Hide);
     }
 
     /// shows the layer window again
     ///
-    /// does nothing when the window is already visible
+    /// Does nothing when the window is already visible. Overwrites a pending show_with
+    /// (its closure is dropped uncalled) or hide.
     pub fn show(&mut self) {
         self.visibility = Some(Visibility::Show(None));
     }
@@ -316,8 +278,10 @@ impl LayerControl {
     /// `show_with` receives the output the window is shown on when it is known; for
     /// [`OutputSelector::Default`](super::OutputSelector::Default) the compositor's choice is
     /// only reported after the surface is mapped, so the last known output is not kept and a
-    /// fallback may be passed. The overrides are written into the window's stored layer state
-    /// and persist until changed. Does nothing when the window is already visible.
+    /// fallback may be passed. The overrides are stored as runtime requests and applied
+    /// over the output's settings; a later output refresh recomputes the effective settings
+    /// and output_settings wins for the fields it sets. Does nothing when the window is
+    /// already visible.
     pub fn show_with<F>(&mut self, overrides: F)
     where
         F: FnOnce(&LayerOutput) -> LayerSettingsOverrides + 'static,
@@ -325,7 +289,8 @@ impl LayerControl {
         self.visibility = Some(Visibility::Show(Some(Box::new(overrides))));
     }
 
-    /// the output the layer window is on, when known
+    /// the output the layer window is on, when known; `None` while hidden, and for
+    /// `OutputSelector::Default` until the surface has been mapped
     ///
     /// the driver keeps this current as the compositor assigns outputs. For
     /// [`OutputSelector::Default`](super::OutputSelector::Default) it is the compositor's
@@ -351,7 +316,11 @@ impl LayerControl {
 
 /// applies queued runtime requests to both the runtime state (storage, for later recompute
 /// from runtime plus output overrides) and the effective state (live), records the current
-/// output/scale, and commits the surface once if the effective state changed
+/// output/scale, validates the final pair once (the effective pair when live, the runtime
+/// pair when only recording), and commits the surface once if the effective state
+/// changed. Requests are stored without validation or live application first, so an
+/// invalid intermediate pair in a batch (e.g. set_size before set_anchor) does not panic;
+/// the final pair is checked before anything is sent live
 pub(crate) fn drain(
     control: Option<&mut LayerControl>,
     runtime: &mut SurfaceState,
@@ -367,12 +336,24 @@ pub(crate) fn drain(
     control.scale = scale;
     let output_name = output.and_then(|output| output.name.as_deref());
     let (requests, visibility) = control.take();
+    if requests.is_empty() {
+        return visibility;
+    }
     let mut changed = false;
     for request in &requests {
-        request.apply(runtime, None, output_name);
-        changed |= request.apply(effective, live, output_name);
+        request.store(runtime);
+        changed |= request.store(effective);
     }
-    if changed && let Some((layer, _)) = live {
+    // only the pair that will actually be sent live is checked here (the effective pair
+    // when live); when merely recording (hidden or gated), the runtime pair is checked
+    // instead and the merged pair is re-validated when it is applied
+    if live.is_some() {
+        validate_size(effective.requested, effective.anchor, output_name);
+    } else {
+        validate_size(runtime.requested, runtime.anchor, output_name);
+    }
+    if changed && let Some((layer, compositor)) = live {
+        effective.apply(layer, compositor);
         layer.commit();
     }
     visibility

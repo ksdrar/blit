@@ -55,8 +55,6 @@ pub struct Backend {
     shared: Option<Arc<SharedGpu>>,
     // the swapchain format this backend's renderer was built for
     format: Option<wgpu::TextureFormat>,
-    // only used until the first resume moves it into SharedGpu
-    instance: Option<wgpu::Instance>,
     stages: Stages,
     alpha: AlphaPreference,
     alpha_warned: bool,
@@ -69,10 +67,6 @@ struct Active {
 }
 
 impl Backend {
-    fn renderer(&self) -> &Renderer {
-        self.renderer.as_ref().expect("GPU renderer is not initialized")
-    }
-
     fn renderer_mut(&mut self) -> &mut Renderer {
         self.renderer.as_mut().expect("GPU renderer is not initialized")
     }
@@ -86,23 +80,20 @@ impl Backend {
 
     /// creates a backend with no surface yet; resume attaches one later
     pub fn new_pending(text: impl TextSystem, config: Config) -> Self {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: BACKENDS,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
         Self {
             pending: Some((Box::new(text), config)),
             active: None,
             renderer: None,
             shared: None,
             format: None,
-            instance: Some(instance),
             stages: Stages::default(),
             alpha: AlphaPreference::default(),
             alpha_warned: false,
         }
     }
 
+    /// sets the alpha preference; must be called before the backend is resumed
+    /// (Backend::new resumes immediately, so use new_pending for a custom preference)
     pub fn alpha(mut self, preference: AlphaPreference) -> Self {
         self.alpha = preference;
         self
@@ -116,8 +107,6 @@ impl Backend {
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) fn set_shared(&mut self, handle: SharedHandle) {
         self.shared = Some(handle.0);
-        // this backend will never create its own instance/device
-        self.instance = None;
     }
 }
 
@@ -127,7 +116,7 @@ impl blit::Context for Backend {
 
 impl blit::HasFrameStore for Backend {
     fn store(&self) -> &blit::FrameStore {
-        self.renderer().store()
+        self.renderer.as_ref().expect("GPU renderer is not initialized").store()
     }
 
     fn store_mut(&mut self) -> blit::FrameStoreMut<'_> {
@@ -163,45 +152,57 @@ impl GraphicsBackend for Backend {
             return Err(IoError::other("GPU backend was shut down").into());
         }
         let size = host.physical_size();
-        let surface = match (&self.shared, &self.instance) {
-            (Some(shared), _) => shared.instance.create_surface(host.clone())?,
-            (None, Some(instance)) => instance.create_surface(host.clone())?,
-            (None, None) => return Err(IoError::other("GPU instance is not available").into()),
+        // the instance is created lazily here: a backend pre-shared via set_shared (every
+        // layer window after the first) never creates one at all
+        let mut instance: Option<wgpu::Instance> = None;
+        let surface = match &self.shared {
+            Some(shared) => shared.instance.create_surface(host.clone())?,
+            None => instance
+                .get_or_insert_with(|| {
+                    wgpu::Instance::new(wgpu::InstanceDescriptor {
+                        backends: BACKENDS,
+                        ..wgpu::InstanceDescriptor::new_without_display_handle()
+                    })
+                })
+                .create_surface(host.clone())?,
         };
         let shared = if let Some(shared) = self.shared.clone() {
             shared
         } else {
-            let instance = self.instance.as_ref().expect("GPU instance");
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            }))?;
+            let adapter = pollster::block_on(
+                instance
+                    .as_ref()
+                    .expect("instance created above for the surface")
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        compatible_surface: Some(&surface),
+                        ..Default::default()
+                    }),
+            )?;
             let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
                 required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
                 ..Default::default()
             }))?;
-            // only move the instance once everything succeeded, so a failed resume can retry
+            // only move the instance into SharedGpu once everything succeeded, so a failed
+            // resume can retry with a fresh one
             let shared = Arc::new(SharedGpu {
                 adapter,
                 device,
                 queue,
-                instance: self.instance.take().expect("GPU instance"),
+                instance: instance.take().expect("instance created above for the surface"),
             });
             self.shared = Some(shared.clone());
             shared
         };
-        let mut config = surface
-            .get_default_config(&shared.adapter, size.width.max(1), size.height.max(1))
-            .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
-        let capabilities = surface.get_capabilities(&shared.adapter);
-        apply_alpha(
-            &mut config,
-            &capabilities.alpha_modes,
+        let config = make_config(
+            &surface,
+            &shared.adapter,
+            size.width.max(1),
+            size.height.max(1),
             self.alpha,
+            self.format,
             &mut self.alpha_warned,
-        );
-        config.format = choose_format(config.format, &capabilities.formats, self.format)?;
+        )?;
         self.format = Some(config.format);
         if self.renderer.is_none() {
             let (text, renderer_config) = self.pending.take().expect("GPU renderer config");
@@ -224,6 +225,7 @@ impl GraphicsBackend for Backend {
     fn shutdown(&mut self) {
         self.suspend();
         self.renderer = None;
+        self.pending = None;
     }
 
     fn create_image(&mut self, data: ImageData) -> ImageHandle {
@@ -287,18 +289,15 @@ impl GraphicsBackend for Backend {
                     retried = true;
                     if matches!(status, CurrentSurfaceTexture::Lost) {
                         let surface = shared.instance.create_surface(active.host.clone())?;
-                        let mut config = surface
-                            .get_default_config(&shared.adapter, active.config.width, active.config.height)
-                            .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
-                        let capabilities = surface.get_capabilities(&shared.adapter);
-                        apply_alpha(
-                            &mut config,
-                            &capabilities.alpha_modes,
+                        let config = make_config(
+                            &surface,
+                            &shared.adapter,
+                            active.config.width,
+                            active.config.height,
                             self.alpha,
+                            Some(active.config.format),
                             &mut self.alpha_warned,
-                        );
-                        config.format =
-                            choose_format(config.format, &capabilities.formats, Some(active.config.format))?;
+                        )?;
                         surface.configure(&shared.device, &config);
                         active.surface = surface;
                         active.config = config;
@@ -333,6 +332,24 @@ struct Stages {
     encode: StageId,
     gpu: StageId,
     present: StageId,
+}
+
+fn make_config(
+    surface: &wgpu::Surface,
+    adapter: &wgpu::Adapter,
+    width: u32,
+    height: u32,
+    alpha: AlphaPreference,
+    remembered: Option<wgpu::TextureFormat>,
+    warned: &mut bool,
+) -> Result<SurfaceConfiguration, GraphicsError> {
+    let mut config = surface
+        .get_default_config(adapter, width, height)
+        .ok_or_else(|| IoError::other("GPU surface is not supported by the adapter"))?;
+    let capabilities = surface.get_capabilities(adapter);
+    apply_alpha(&mut config, &capabilities.alpha_modes, alpha, warned);
+    config.format = choose_format(config.format, &capabilities.formats, remembered)?;
+    Ok(config)
 }
 
 fn apply_alpha(

@@ -29,13 +29,13 @@ nix develop --command cargo run -p blit-demo --no-default-features --features wg
 desktop + GPU + layer shell (linux):
 
 ```sh
-nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --example desktop-layer-demo
+nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --release --example desktop-layer-demo
 ```
 
 layer shell on every connected output:
 
 ```sh
-nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --example desktop-layer-multi-demo
+nix develop --command cargo run -p blit-demo --no-default-features --features layer-shell --release --example desktop-layer-multi-demo
 ```
 
 ## example
@@ -104,6 +104,7 @@ desktop (pick `cpu` or `wgpu`):
 ```sh
 cargo add blit-ui blit-gui blit-gui-widget blit-text-parley
 cargo add blit-desktop --features cpu
+cargo add blit-desktop --features layer-shell
 ```
 
 `blit-ui` exposes its library as `blit`, so import it with `use blit::...`.

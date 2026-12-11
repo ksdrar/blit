@@ -42,8 +42,8 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerApp for A {}
 /// a zero dimension requires both opposite anchors, otherwise the compositor rejects the surface
 /// with a protocol error, so an invalid pair panics here instead
 pub(super) fn validate_size(size: (u32, u32), anchor: Anchor, output: Option<&str>) {
-    let where_ = output.map_or_else(String::new, |name| format!(" on output {name}"));
     if size.0 == 0 && !anchor.contains(Anchor::LEFT | Anchor::RIGHT) {
+        let where_ = output.map_or_else(String::new, |name| format!(" on output {name}"));
         panic!(
             "layer width is 0{where_} but both LEFT and RIGHT anchors are not set: \
              zwlr_layer_surface_v1 requires opposite anchors on an axis when its size is 0; \
@@ -51,6 +51,7 @@ pub(super) fn validate_size(size: (u32, u32), anchor: Anchor, output: Option<&st
         );
     }
     if size.1 == 0 && !anchor.contains(Anchor::TOP | Anchor::BOTTOM) {
+        let where_ = output.map_or_else(String::new, |name| format!(" on output {name}"));
         panic!(
             "layer height is 0{where_} but both TOP and BOTTOM anchors are not set: \
              zwlr_layer_surface_v1 requires opposite anchors on an axis when its size is 0; \
@@ -253,16 +254,6 @@ pub struct LayerSettingsOverrides {
 }
 
 impl LayerSettingsOverrides {
-    pub(crate) fn has_overrides(&self) -> bool {
-        self.size.is_some()
-            || self.margin.is_some()
-            || self.anchor.is_some()
-            || self.layer.is_some()
-            || self.exclusive_zone.is_some()
-            || self.keyboard.is_some()
-            || self.input_region.is_some()
-    }
-
     pub fn size(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
         self
@@ -343,14 +334,15 @@ impl LayerSettings {
 /// `make_context` receives the input proxy and task scope and returns the application and its
 /// context, like the `init` closure of the window driver. `output_settings` receives the output
 /// the surface is placed on and returns the settings for it, applied before the first `build`.
-/// a reconnected output reuses the recycled app, context and executor and keeps the layer
-/// settings its surface had when it closed.
+/// a reconnected output reuses the recycled app, context and executor and keeps its
+/// runtime LayerControl settings; output overrides are re-derived for that output.
 ///
 /// when the output's mode, scale or transform changes, or the compositor reports a new
 /// fractional scale for the surface, `output_settings` runs again with the updated
-/// [`LayerOutput`] and its `Some` fields are applied on top of the current settings, so
-/// runtime changes made through `LayerControl` to those fields are overridden. it is not
-/// re-run before the first configure.
+/// [`LayerOutput`]. The effective settings are recomputed from the stored runtime
+/// (LayerControl) settings plus the new overrides, so a previous output's overrides do
+/// not stick and runtime changes to fields the new overrides set are overridden. It is
+/// not re-run before the first configure or while a placement is settling.
 ///
 /// with [`OutputSelector::Default`] the output is not known when the surface is created, so the
 /// surface starts as a 1x1 placeholder in the top-left corner. blank frames are presented until
@@ -508,9 +500,10 @@ where
 /// runs one layer surface per selected output until the session ends
 ///
 /// outputs may disconnect and reconnect; a surface is created again for each output that
-/// comes back, with the layer settings it had when it closed. `output_settings` runs again and
-/// its `Some` fields are applied on top of those settings; it also runs again when an output's
-/// mode, scale or transform changes or a new fractional scale is reported
+/// comes back, keeping its runtime LayerControl settings. `output_settings` runs again for
+/// that output and its `Some` fields are applied over the runtime settings; it also runs
+/// again when an output's mode, scale or transform changes or a new fractional scale is
+/// reported
 pub fn run_layer_multi<A, F, S>(config: LayerMultiConfig<F, S>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,

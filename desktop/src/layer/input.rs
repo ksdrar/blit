@@ -110,14 +110,13 @@ impl<A: LayerApp> Inner<A> {
         {
             core.push_text(text);
         }
-        core.request_redraw();
     }
 
     fn move_touch(&mut self, id: i32, position: (f64, f64), phase: TouchPhase) {
-        self.touch_positions.insert(id, position);
         let Some(slot) = self.touch_slots.get(&id).copied() else {
             return;
         };
+        self.touch_positions.insert(id, position);
         let Some(window) = self.windows[slot].as_mut() else {
             return;
         };
@@ -128,7 +127,6 @@ impl<A: LayerApp> Inner<A> {
                 position: logical(position, ui_scale),
                 phase,
             });
-            core.request_redraw();
         }
     }
 }
@@ -161,7 +159,6 @@ impl<A: LayerApp> KeyboardHandler for Inner<A> {
             && let Some(core) = self.windows[slot].as_mut().and_then(|window| window.core.as_mut())
         {
             core.cancel_inputs();
-            core.request_redraw();
         }
     }
 
@@ -318,9 +315,6 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                     }
                 }
             }
-            if let Some(core) = &mut window.core {
-                core.request_redraw();
-            }
         }
     }
 }
@@ -368,10 +362,13 @@ impl<A: LayerApp> TouchHandler for Inner<A> {
     fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
-        for slot in self.touch_slots.values().copied() {
+        // one Cancel per window, not one per finger
+        let mut slots: Vec<usize> = self.touch_slots.values().copied().collect();
+        slots.sort_unstable();
+        slots.dedup();
+        for slot in slots {
             if let Some(core) = self.windows[slot].as_mut().and_then(|window| window.core.as_mut()) {
                 core.cancel_inputs();
-                core.request_redraw();
             }
         }
         self.touch_slots.clear();

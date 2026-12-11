@@ -61,7 +61,7 @@ pub type GraphicsError = Box<dyn Error>;
 
 pub trait GraphicsBackend: blit_gui::Context + 'static {
     /// attaches the backend to a surface host; backends constructed for a window are already
-    /// attached and treat this as a no-op
+    /// attached and treat this as a no-op. Attaching a different host requires suspend() first.
     fn resume(&mut self, _host: Arc<dyn SurfaceHost>) -> Result<(), GraphicsError> {
         Ok(())
     }
