@@ -75,7 +75,15 @@ pub(super) struct Window<A: LayerApp> {
     pub(super) pending_events: Vec<Event<A::Input>>,
     pub(super) fractional_scale: Option<f32>,
     pub(super) logical_size: (u32, u32),
-    // the layer settings survive a hide/show and are re-applied to a new surface
+    // config base plus runtime LayerControl requests, without per-output overrides;
+    // None until the first output is known (a Default placeholder)
+    pub(super) runtime: Option<control::SurfaceState>,
+    // overrides from output_settings for the current output, applied over runtime
+    pub(super) output_overrides: LayerSettingsOverrides,
+    // the output the settings were last computed for, to avoid re-running on unchanged info
+    pub(super) last_settings_output: Option<LayerOutput>,
+    pub(super) configured_once: bool,
+    // the effective settings applied to the live surface: runtime merged with output_overrides
     pub(super) surface: control::SurfaceState,
     pub(super) pending_show: Option<control::ShowWith>,
     pub(super) first_configure: bool,
@@ -173,7 +181,8 @@ pub(crate) struct Inner<A: LayerApp> {
     spare_contexts: Vec<(Parked<A>, Arc<std::sync::Mutex<(usize, u64)>>)>,
     // surfaces from a wl_compositor older than version 3 cannot set a buffer scale
     buffer_scale_supported: bool,
-    // layer settings of outputs whose surface closed, restored when the output comes back
+    // runtime settings of outputs whose surface closed, restored when the output comes back;
+    // output overrides are re-derived via output_settings at that point
     retained: HashMap<String, control::SurfaceState>,
     multi: bool,
     // outputs are enumerated once after the first dispatch, when sctk has their info
@@ -424,32 +433,40 @@ impl<A: LayerApp> Inner<A> {
         }
     }
 
-    /// re-runs `output_settings` for a window whose output or fractional scale changed and
-    /// applies any overrides on top of its current settings
+    /// re-runs `output_settings` for a window whose output or fractional scale changed, then
+    /// recomputes its effective settings from the runtime state plus the new overrides, so a
+    /// previous output's overrides do not stick
     ///
-    /// skipped before the first configure: the initial settings were already applied when the
-    /// surface was created, and the first preferred-scale event typically arrives before then
+    /// skipped before the first configure (the initial settings were already applied when the
+    /// surface was created, and the first preferred-scale event typically arrives before
+    /// then) and when the output is unchanged since the last run
     fn refresh_output_settings(&mut self, slot: usize) {
         let output = {
             let Some(window) = self.windows[slot].as_ref() else {
                 return;
             };
-            if window.first_configure {
+            if !window.configured_once
+                || window.phase == SurfacePhase::AwaitingOutput
+                || window.last_settings_output.as_ref() == Some(&window.output_info)
+            {
                 return;
             }
             window.output_info.clone()
         };
         let overrides = self.output_settings(&output);
-        if !overrides.has_overrides() {
-            return;
-        }
         let Some(window) = self.windows[slot].as_mut() else {
             return;
         };
-        let merged = window
-            .surface
+        window.last_settings_output = Some(output);
+        window.output_overrides = overrides;
+        let Some(runtime) = &window.runtime else {
+            return;
+        };
+        let mut merged = runtime
             .clone()
-            .with_output_settings(overrides, output.name.as_deref());
+            .with_output_settings(window.output_overrides.clone(), window.output_info.name.as_deref());
+        // visibility is tracked on the effective state by hide/show, not by runtime requests
+        merged.visible = window.surface.visible;
         if merged == window.surface {
             return;
         }
@@ -460,19 +477,43 @@ impl<A: LayerApp> Inner<A> {
         }
     }
 
-    /// applies the output's settings to a placeholder once the compositor has placed it there
+    /// applies the output's settings to a placeholder once the compositor has placed it there;
+    /// a deferred show_with, if any, is stored as a runtime request and applied over them
     fn place_window(&mut self, slot: usize) {
-        let Some(window) = self.windows[slot].as_ref() else {
-            return;
+        let output = {
+            let Some(window) = self.windows[slot].as_ref() else {
+                return;
+            };
+            window.output_info.clone()
         };
-        let output = window.output_info.clone();
         let overrides = self.output_settings(&output);
+        let show_overrides = {
+            let Some(window) = self.windows[slot].as_mut() else {
+                return;
+            };
+            window.pending_show.take().map(|show| show(&output))
+        };
         let Some(window) = self.windows[slot].as_mut() else {
             return;
         };
+        window.last_settings_output = Some(output.clone());
+        window.output_overrides = overrides;
+        if window.runtime.is_none() {
+            window.runtime = Some(control::SurfaceState::new(&self.settings));
+        }
         let previous = window.surface.requested;
-        window.surface =
-            control::SurfaceState::new(&self.settings).with_output_settings(overrides, output.name.as_deref());
+        let visible = window.surface.visible;
+        let runtime = window.runtime.clone().expect("runtime set above");
+        let mut effective = runtime
+            .clone()
+            .with_output_settings(window.output_overrides.clone(), output.name.as_deref());
+        if let Some(show) = show_overrides {
+            // show_with persists as a runtime request, applied over the output's overrides
+            window.runtime = Some(runtime.with_output_settings(show.clone(), output.name.as_deref()));
+            effective = effective.with_output_settings(show, output.name.as_deref());
+        }
+        effective.visible = visible;
+        window.surface = effective;
         if let Some(layer) = &window.layer {
             window.surface.apply(layer, &self.compositor);
             layer.commit();
@@ -578,10 +619,16 @@ impl<A: LayerApp> Inner<A> {
             }
         };
         let name = layer_output.name.as_deref();
-        let (surface_state, phase) = if output.is_none() {
-            (control::SurfaceState::placeholder(), SurfacePhase::AwaitingOutput)
+        let (runtime, output_overrides, surface_state, phase, last_settings_output) = if output.is_none() {
+            (
+                None,
+                LayerSettingsOverrides::default(),
+                control::SurfaceState::placeholder(),
+                SurfacePhase::AwaitingOutput,
+                None,
+            )
         } else {
-            let base = match layer_output.name.as_ref().and_then(|key| self.retained.remove(key)) {
+            let runtime = match layer_output.name.as_ref().and_then(|key| self.retained.remove(key)) {
                 Some(retained) => control::SurfaceState {
                     visible: true,
                     ..retained
@@ -589,7 +636,14 @@ impl<A: LayerApp> Inner<A> {
                 None => control::SurfaceState::new(&settings),
             };
             let overrides = self.output_settings(&layer_output);
-            (base.with_output_settings(overrides, name), SurfacePhase::Ready)
+            let surface_state = runtime.clone().with_output_settings(overrides.clone(), name);
+            (
+                Some(runtime),
+                overrides,
+                surface_state,
+                SurfacePhase::Ready,
+                Some(layer_output.clone()),
+            )
         };
 
         let (layer, viewport, fractional_scale_object) = self.make_layer_surface(&surface_state, output.as_ref());
@@ -619,6 +673,10 @@ impl<A: LayerApp> Inner<A> {
             fractional_scale_object,
             fractional_scale: None,
             logical_size: (0, 0),
+            runtime,
+            output_overrides,
+            last_settings_output,
+            configured_once: false,
             surface: surface_state,
             phase,
             pending_show: None,
@@ -646,10 +704,10 @@ impl<A: LayerApp> Inner<A> {
         let Some(window) = self.windows[slot].take() else {
             return;
         };
-        if let Some(name) = window.output_info.name.clone()
-            && !matches!(self.selector, OutputSelector::Default)
+        if !matches!(self.selector, OutputSelector::Default)
+            && let (Some(name), Some(runtime)) = (window.output_info.name.clone(), window.runtime.clone())
         {
-            self.retained.insert(name, window.surface);
+            self.retained.insert(name, runtime);
         }
         // a single-window session keeps its app, context and executor so a reconnected output
         // can create a window again; multi sessions release everything belonging to this surface
@@ -796,7 +854,11 @@ impl<A: LayerApp> Inner<A> {
             return Ok(());
         }
         let mut override_size = None;
-        if let Some(show) = window.pending_show.take() {
+        // in AwaitingOutput (a Default placeholder, including on re-show) the real output is
+        // not known yet: defer show_with to place_window, which runs it with the real output
+        if window.phase != SurfacePhase::AwaitingOutput
+            && let Some(show) = window.pending_show.take()
+        {
             // the compositor's output is only reported after the surface is mapped, so fall
             // back to the first output here and update it when wl_surface.enter arrives
             let info = if window.output_info.name.is_some() {
@@ -812,6 +874,12 @@ impl<A: LayerApp> Inner<A> {
             let overrides = show(&info);
             let shown_size = overrides.size;
             let has_overrides = overrides.has_overrides();
+            // show_with overrides persist as runtime requests, applied over the output's
+            let runtime = window
+                .runtime
+                .clone()
+                .unwrap_or_else(|| control::SurfaceState::new(&self.settings));
+            window.runtime = Some(runtime.with_output_settings(overrides.clone(), info.name.as_deref()));
             window.surface = window
                 .surface
                 .clone()
@@ -846,6 +914,7 @@ impl<A: LayerApp> Inner<A> {
             window.fractional_scale.is_some(),
         );
         window.first_configure = false;
+        window.configured_once = true;
         if window.phase == SurfacePhase::Settling {
             window.phase = SurfacePhase::Ready;
         }
@@ -1001,7 +1070,7 @@ impl<A: LayerApp> Inner<A> {
             .and_then(|output| self.output_state.info(output))
             .map(LayerOutput::from_info)
             .unwrap_or_else(LayerOutput::fallback);
-        let surface_state = {
+        {
             let Some(window) = self.windows[slot].as_mut() else {
                 return Ok(());
             };
@@ -1010,11 +1079,18 @@ impl<A: LayerApp> Inner<A> {
             window.first_configure = true;
             window.logical_size = (0, 0);
             window.fractional_scale = None;
+            window.sync_fractional_scale();
             window.axis_active = false;
             if default {
-                // wait for wl_surface.enter to report the compositor's current default output
+                // wait for wl_surface.enter to report the compositor's current default output:
+                // re-enter the placeholder gate so no real frame is presented at the fallback
+                // scale before the output (and its scale) is known
                 window.output = None;
                 window.output_info = LayerOutput::fallback();
+                window.output_overrides = LayerSettingsOverrides::default();
+                window.last_settings_output = None;
+                window.surface = control::SurfaceState::placeholder();
+                window.phase = SurfacePhase::AwaitingOutput;
             } else {
                 window.output_info = info;
                 window.output = target.clone();
@@ -1027,6 +1103,14 @@ impl<A: LayerApp> Inner<A> {
                     self.output_slots.insert(output.id(), slot);
                 }
             }
+        }
+        if !default {
+            self.refresh_output_settings(slot);
+        }
+        let surface_state = {
+            let Some(window) = self.windows[slot].as_ref() else {
+                return Ok(());
+            };
             window.surface.clone()
         };
         let (layer, viewport, fractional_scale_object) = self.make_layer_surface(&surface_state, target.as_ref());
@@ -1063,13 +1147,21 @@ impl<A: LayerApp> Inner<A> {
                 Some(&window.output_info)
             };
             let control = window.core.as_mut().and_then(Core::layer_control_mut);
-            let visibility = control::drain(
-                control,
-                window.layer.as_ref().map(|layer| (layer, &self.compositor)),
-                &mut window.surface,
-                output,
-                scale,
-            );
+            // requests are recorded in the runtime state and applied live to the effective
+            // state, so they win over output overrides until the next output refresh
+            // recomputes the effective state. Before the first placement there is no runtime
+            // state yet and the app has not built a frame, so there is nothing to drain.
+            // while the placeholder gate is active, requests are recorded in the runtime
+            // state only; place_window applies them once the output is known
+            let live = if window.phase == SurfacePhase::AwaitingOutput {
+                None
+            } else {
+                window.layer.as_ref().map(|layer| (layer, &self.compositor))
+            };
+            let visibility = match window.runtime.as_mut() {
+                Some(runtime) => control::drain(control, runtime, &mut window.surface, live, output, scale),
+                None => None,
+            };
             match visibility {
                 Some(control::Visibility::Hide) if window.surface.visible => {
                     actions.push((slot, Action::Hide));
@@ -1162,6 +1254,7 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
         if let Err(error) = self.update_scale(slot) {
             self.error = Some(error);
         }
+        self.refresh_output_settings(slot);
     }
 
     fn transform_changed(
@@ -1219,6 +1312,8 @@ impl<A: LayerApp> CompositorHandler for Inner<A> {
             .is_some_and(|window| window.phase == SurfacePhase::AwaitingOutput)
         {
             self.place_window(slot);
+        } else {
+            self.refresh_output_settings(slot);
         }
     }
 

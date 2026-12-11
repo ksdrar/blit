@@ -66,10 +66,13 @@ pub(crate) enum Request {
 }
 
 impl Request {
-    /// applies the request to the stored state and, when the surface is live, to the layer;
-    /// returns whether the stored state changed
+    /// applies the request to the given state, validating size/anchor pairs, and to the
+    /// layer surface when it is live; returns whether the state changed. drain applies each
+    /// request to both the runtime state (storage) and the effective state (live), so a
+    /// runtime request wins over output overrides until the next output refresh recomputes
+    /// the effective state from runtime plus overrides
     fn apply(
-        self,
+        &self,
         state: &mut SurfaceState,
         live: Option<(&LayerSurface, &CompositorState)>,
         output: Option<&str>,
@@ -84,53 +87,53 @@ impl Request {
         }
         match self {
             Self::SetSize(width, height) => {
-                validate_size((width, height), state.anchor, output);
-                let changed = set(&mut state.requested, (width, height));
+                validate_size((*width, *height), state.anchor, output);
+                let changed = set(&mut state.requested, (*width, *height));
                 if changed && let Some((layer, _)) = live {
-                    layer.set_size(width, height);
+                    layer.set_size(*width, *height);
                 }
                 changed
             }
             Self::SetAnchor(anchor) => {
-                validate_size(state.requested, anchor, output);
-                let changed = set(&mut state.anchor, anchor);
+                validate_size(state.requested, *anchor, output);
+                let changed = set(&mut state.anchor, *anchor);
                 if changed && let Some((layer, _)) = live {
                     layer.set_anchor(SctkAnchor::from_bits_truncate(anchor.bits()));
                 }
                 changed
             }
             Self::SetMargin(margin) => {
-                let changed = set(&mut state.margin, margin);
+                let changed = set(&mut state.margin, *margin);
                 if changed && let Some((layer, _)) = live {
                     layer.set_margin(margin.top, margin.right, margin.bottom, margin.left);
                 }
                 changed
             }
             Self::SetExclusiveZone(zone) => {
-                let changed = set(&mut state.exclusive_zone, zone);
+                let changed = set(&mut state.exclusive_zone, *zone);
                 if changed && let Some((layer, _)) = live {
-                    layer.set_exclusive_zone(zone);
+                    layer.set_exclusive_zone(*zone);
                 }
                 changed
             }
             Self::SetLayer(layer_kind) => {
-                let changed = set(&mut state.layer, layer_kind);
+                let changed = set(&mut state.layer, *layer_kind);
                 if changed && let Some((layer, _)) = live {
-                    layer.set_layer(sctk_layer(layer_kind));
+                    layer.set_layer(sctk_layer(*layer_kind));
                 }
                 changed
             }
             Self::SetKeyboardInteractivity(keyboard) => {
-                let changed = set(&mut state.keyboard, keyboard);
+                let changed = set(&mut state.keyboard, *keyboard);
                 if changed && let Some((layer, _)) = live {
-                    layer.set_keyboard_interactivity(sctk_keyboard(keyboard));
+                    layer.set_keyboard_interactivity(sctk_keyboard(*keyboard));
                 }
                 changed
             }
             Self::SetInputRegion(region) => {
                 let changed = set(&mut state.input_region, region.clone());
                 if changed && let Some((layer, compositor)) = live {
-                    apply_input_region(compositor, layer, &region);
+                    apply_input_region(compositor, layer, region);
                 }
                 changed
             }
@@ -346,11 +349,14 @@ impl LayerControl {
     }
 }
 
-/// applies queued requests and commits the surface once, if any of them changed it
+/// applies queued runtime requests to both the runtime state (storage, for later recompute
+/// from runtime plus output overrides) and the effective state (live), records the current
+/// output/scale, and commits the surface once if the effective state changed
 pub(crate) fn drain(
     control: Option<&mut LayerControl>,
+    runtime: &mut SurfaceState,
+    effective: &mut SurfaceState,
     live: Option<(&LayerSurface, &CompositorState)>,
-    state: &mut SurfaceState,
     output: Option<&LayerOutput>,
     scale: f32,
 ) -> Option<Visibility> {
@@ -362,8 +368,9 @@ pub(crate) fn drain(
     let output_name = output.and_then(|output| output.name.as_deref());
     let (requests, visibility) = control.take();
     let mut changed = false;
-    for request in requests {
-        changed |= request.apply(state, live, output_name);
+    for request in &requests {
+        request.apply(runtime, None, output_name);
+        changed |= request.apply(effective, live, output_name);
     }
     if changed && let Some((layer, _)) = live {
         layer.commit();

@@ -102,11 +102,7 @@ impl<A: Application> Core<A> {
             desktop.graphics.register_profiler(&mut desktop.profiler);
             stages
         };
-        {
-            let desktop = context.as_mut();
-            desktop.graphics.resume(host.clone())?;
-            desktop.graphics.set_scale(host.scale_factor() as f32);
-        }
+        context.as_mut().graphics.resume(host.clone())?;
         let mut core = Self {
             app,
             executor,
@@ -124,6 +120,7 @@ impl<A: Application> Core<A> {
             occluded: false,
             suspended: false,
         };
+        core.sync_scale();
         core.resize(size)?;
         Ok(core)
     }
@@ -136,6 +133,7 @@ impl<A: Application> Core<A> {
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) fn resume(&mut self) -> Result<(), RunError> {
         self.context.as_mut().graphics.resume(self.host.clone())?;
+        self.sync_scale();
         self.suspended = false;
         self.resize(self.host.physical_size())
     }
@@ -205,6 +203,13 @@ impl<A: Application> Core<A> {
 
     pub(crate) fn scale(&self) -> f32 {
         self.host.scale_factor() as f32 * self.ui_scale
+    }
+
+    /// a resumed surface can have a different host scale than the renderer last painted at,
+    /// so the renderer is set from the same value layout reads through scale()
+    fn sync_scale(&mut self) {
+        let scale = self.scale();
+        self.context.as_mut().graphics.set_scale(scale);
     }
 
     // used by the wayland input driver to convert surface-local coordinates, which are already
