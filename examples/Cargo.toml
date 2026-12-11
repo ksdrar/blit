@@ -10,6 +10,7 @@ autoexamples = false
 default = ["cpu"]
 cpu = ["blit-desktop/cpu", "dep:blit-cpu"]
 wgpu = ["blit-desktop/wgpu", "dep:blit-wgpu", "dep:wgpu", "dep:bytemuck"]
+layer-shell = ["wgpu", "blit-desktop/layer-shell"]
 
 [lib]
 path = "demo.rs"
@@ -32,6 +33,16 @@ blit-tui = { path = "../tui" }
 [[example]]
 name = "desktop-demo"
 path = "desktop.rs"
+
+[[example]]
+name = "desktop-layer-demo"
+path = "desktop_layer.rs"
+required-features = ["layer-shell"]
+
+[[example]]
+name = "desktop-layer-multi-demo"
+path = "desktop_layer_multi.rs"
+required-features = ["layer-shell"]
 
 [[example]]
 name = "tui-demo"

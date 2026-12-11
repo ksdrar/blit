@@ -10,27 +10,47 @@ use crate::{GraphicsBackend, clipboard::Clipboard};
 pub struct DesktopContext<G> {
     pub profiler: FrameProfiler,
     pub graphics: G,
-    pub window: Arc<Window>,
+    /// the native window, when this context drives one; layer contexts have none
+    pub window: Option<Arc<Window>>,
     /// set by the window close request or by the app to exit after the frame
     /// clear inside [`Application::build`](crate::Application::build) to cancel closing
     pub quit: bool,
     pub(crate) clipboard: Option<Clipboard>,
     pub(crate) paste_requested: bool,
     pub(crate) pending_paste: Option<String>,
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    pub(crate) layer: Option<crate::layer::LayerControl>,
 }
 
 impl<G: GraphicsBackend> DesktopContext<G> {
     pub fn new(window: Arc<Window>, graphics: G) -> Self {
         let clipboard = Clipboard::new(window.clone());
+        let mut context = Self::new_detached(graphics);
+        context.window = Some(window);
+        context.clipboard = clipboard;
+        context
+    }
+
+    /// a context without a native window, for drivers that attach a surface later (layer
+    /// surfaces); the driver sets the clipboard and layer control
+    pub fn new_detached(graphics: G) -> Self {
         Self {
             profiler: FrameProfiler::default(),
             graphics,
-            window,
+            window: None,
             quit: false,
-            clipboard,
+            clipboard: None,
             paste_requested: false,
             pending_paste: None,
+            #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+            layer: None,
         }
+    }
+
+    /// queues runtime changes to the layer surface, if this context drives one
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    pub fn layer(&mut self) -> Option<&mut crate::layer::LayerControl> {
+        self.layer.as_mut()
     }
 }
 

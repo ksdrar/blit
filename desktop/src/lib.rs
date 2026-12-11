@@ -11,6 +11,10 @@
 //! - `cpu` renders on the cpu with [`cpu::Backend`]
 //! - `wgpu` renders with wgpu with [`wgpu::Backend`]
 //!
+//! # layer shell
+//!
+//! with the `layer-shell` feature blit can run as a wayland layer surface, see [`layer`].
+//!
 //! # custom context
 //!
 //! wrap [`DesktopContext`] in your own struct, implement [`AsMut<DesktopContext<G>>`](AsMut) and
@@ -19,23 +23,31 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 compile_error!("blit-desktop currently supports Linux, macOS, and Windows only");
 
+#[cfg(all(feature = "layer-shell", not(target_os = "linux")))]
+compile_error!("layer-shell requires linux");
+
 pub use blit_executor::{Borrow, Project, TaskCx, TaskId, TaskScope};
 pub use winit;
 
 pub use self::{
     context::DesktopContext,
     event_loop::{Session, run},
+    host::SurfaceHost,
 };
 
 mod clipboard;
 mod context;
+mod core;
 #[cfg(feature = "cpu")]
 pub mod cpu;
 mod event_loop;
+mod host;
+#[cfg(all(feature = "layer-shell", target_os = "linux"))]
+pub mod layer;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
 
-use std::{error::Error, fmt, time::Instant};
+use std::{error::Error, fmt, sync::Arc, time::Instant};
 
 use blit::LogicalRect;
 use blit_gui::{
@@ -43,14 +55,25 @@ use blit_gui::{
     style::BorderRadius,
 };
 use blit_profile::FrameProfiler;
-use winit::{
-    dpi::PhysicalSize,
-    event_loop::{EventLoopClosed, EventLoopProxy as WinitEventLoopProxy},
-};
+use winit::{dpi::PhysicalSize, event_loop::EventLoopClosed};
 
 pub type GraphicsError = Box<dyn Error>;
 
 pub trait GraphicsBackend: blit_gui::Context + 'static {
+    /// attaches the backend to a surface host; backends constructed for a window are already
+    /// attached and treat this as a no-op
+    fn resume(&mut self, _host: Arc<dyn SurfaceHost>) -> Result<(), GraphicsError> {
+        Ok(())
+    }
+
+    /// releases the surface while keeping the device and renderer for a later resume
+    fn suspend(&mut self) {}
+
+    /// releases the surface and renderer; the device is released when the backend is dropped
+    fn shutdown(&mut self) {
+        self.suspend();
+    }
+
     fn create_image(&mut self, data: ImageData) -> ImageHandle;
 
     fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), GraphicsError>;
@@ -75,7 +98,7 @@ pub trait GraphicsBackend: blit_gui::Context + 'static {
 
 /// sends application input to the desktop event loop
 pub struct EventLoopProxy<T: 'static> {
-    inner: WinitEventLoopProxy<event_loop::Event<T>>,
+    pub(crate) inner: event_loop::Waker<T>,
 }
 
 impl<T> Clone for EventLoopProxy<T> {
@@ -89,8 +112,8 @@ impl<T> Clone for EventLoopProxy<T> {
 impl<T> EventLoopProxy<T> {
     pub fn send_event(&self, input: T) -> Result<(), EventLoopClosed<T>> {
         self.inner
-            .send_event(event_loop::Event::Input(input))
-            .map_err(|error| match error.0 {
+            .send(event_loop::Event::Input(input))
+            .map_err(|event| match event {
                 event_loop::Event::Input(input) => EventLoopClosed(input),
                 event_loop::Event::TasksReady | event_loop::Event::Paste(_) => unreachable!(),
             })
@@ -114,6 +137,15 @@ pub enum RunError {
     EventLoop(winit::error::EventLoopError),
     Window(winit::error::OsError),
     Graphics(GraphicsError),
+    /// a wayland connection or protocol error
+    Wayland(String),
+    /// the compositor does not support zwlr_layer_shell_v1
+    LayerShellUnavailable,
+    /// a named output is not connected; only reported for OutputSelector::Name
+    OutputNotFound {
+        requested: String,
+        connected: Vec<String>,
+    },
 }
 
 impl fmt::Display for RunError {
@@ -122,6 +154,21 @@ impl fmt::Display for RunError {
             Self::EventLoop(error) => error.fmt(formatter),
             Self::Window(error) => error.fmt(formatter),
             Self::Graphics(error) => error.fmt(formatter),
+            Self::Wayland(message) => write!(formatter, "wayland error: {message}"),
+            Self::LayerShellUnavailable => write!(formatter, "compositor does not support zwlr_layer_shell_v1"),
+            Self::OutputNotFound { requested, connected } if connected.is_empty() => {
+                write!(
+                    formatter,
+                    "no output named {requested:?} is connected (no outputs connected)"
+                )
+            }
+            Self::OutputNotFound { requested, connected } => {
+                write!(
+                    formatter,
+                    "no output named {requested:?} is connected (connected: {})",
+                    connected.join(", ")
+                )
+            }
         }
     }
 }
