@@ -475,13 +475,14 @@ impl<A: Application> Core<A> {
     /// visual frames. used for hidden layer surfaces, and by both drivers when a presenting
     /// redraw is throttled by the compositor so input and timers are not gated on
     /// presentation. the built tree is remembered (built_unpresented) so a later presenting
-    /// redraw rebuilds and presents it instead of discarding the update. a suspended or
-    /// zero-size window does not build, except that a quit request still builds (mirroring
-    /// Core::redraw) so it is not stranded
+    /// redraw rebuilds and presents it instead of discarding the update. a zero-size window
+    /// does not build, except that a quit request still builds (mirroring Core::redraw) so
+    /// it is not stranded. suspended cores do build here: hidden layer windows are detached
+    /// and suspended, and building is how they queue being shown again
     pub(crate) fn redraw_unpresented(&mut self) -> Result<Flow, RunError> {
         let quit = self.context.as_mut().quit;
         let physical = self.host.physical_size();
-        if !quit && (self.suspended || physical.width == 0 || physical.height == 0) {
+        if !quit && (physical.width == 0 || physical.height == 0) {
             return Ok(Flow::Continue);
         }
         let scale = self.scale().max(f32::EPSILON);
