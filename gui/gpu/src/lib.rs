@@ -701,12 +701,17 @@ impl Renderer {
                 binding: &self.bind_group,
                 timestamps: active_timestamps,
                 snapshots: &self.snapshots,
+                executed: vec![None; self.snapshots.len()],
             };
             for batches in self
                 .batches
                 .chunk_by(|left, right| matches!((left, right), (Batch::Draw { .. }, Batch::Draw { .. })))
             {
                 if let [Batch::Capture { slot, area }] = batches {
+                    if context.executed.len() <= *slot as usize {
+                        context.executed.resize(*slot as usize + 1, None);
+                    }
+                    context.executed[*slot as usize] = Some(*area);
                     let effect = effect.unwrap();
                     let texture = &self.snapshots[*slot as usize].as_ref().unwrap().texture;
                     context.encoder().copy_texture_to_texture(
@@ -851,6 +856,9 @@ impl Renderer {
         self.list.clear();
         self.replays.clear();
         self.calls.clear();
+        for snapshot in self.snapshots.iter_mut().flatten() {
+            snapshot.valid_area = None;
+        }
         self.paint_clip = 0;
         self.paint_clips.clear();
         self.scratch.reset();

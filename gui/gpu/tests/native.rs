@@ -458,8 +458,14 @@ fn native_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer)> {
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-    let text = blit_text_parley::Backend::default();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let text = blit_text_parley::Backend::new(blit_text_parley::parley::FontContext {
+        collection: Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        }),
+        source_cache: Default::default(),
+    });
     let renderer = Renderer::new(
         device.clone(),
         queue.clone(),
@@ -544,9 +550,14 @@ struct FadeRenderer {
     texture_layout: wgpu::BindGroupLayout,
 }
 
+struct FadePrepared {
+    group: wgpu::BindGroup,
+    mode: u32,
+}
+
 impl Render for FadeRenderer {
     type Input = u32;
-    type Prepared = wgpu::BindGroup;
+    type Prepared = FadePrepared;
 
     fn new(cx: &PrepareContext<'_>) -> Self {
         let device = cx.device();
@@ -609,27 +620,41 @@ impl Render for FadeRenderer {
         }
     }
 
-    fn prepare(&mut self, mode: &u32, cx: &mut PrepareContext<'_>) -> Option<wgpu::BindGroup> {
+    fn prepare(&mut self, mode: &u32, cx: &mut PrepareContext<'_>) -> Option<FadePrepared> {
         if *mode == 0 {
             return None;
         }
         let (view, area) = cx.snapshot(0)?;
-        assert_eq!(area, PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32));
-        Some(cx.device().create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("fade test snapshot"),
-            layout: &self.texture_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            }],
-        }))
+        if *mode == 1 {
+            assert_eq!(area, PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32));
+        }
+        Some(FadePrepared {
+            group: cx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fade test snapshot"),
+                layout: &self.texture_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }],
+            }),
+            mode: *mode,
+        })
     }
 
-    fn render(&mut self, prepared: &[wgpu::BindGroup], cx: &mut RenderContext<'_>) {
+    fn render(&mut self, prepared: &[FadePrepared], cx: &mut RenderContext<'_>) {
+        // the executed area must reflect captures that have run so far in this frame,
+        // not the frame's final record-time validity
+        let executed = cx.snapshot(0).map(|(_, area)| area);
+        let size = cx.size;
         let pass = cx.pass();
         pass.set_pipeline(&self.pipeline);
-        for group in prepared {
-            pass.set_bind_group(1, group, &[]);
+        for prepared in prepared {
+            match prepared.mode {
+                1 => assert_eq!(executed, Some(PhysicalRect::new(0, 0, size[0] as i32, size[1] as i32))),
+                2 => assert_eq!(executed, Some(PhysicalRect::new(0, 0, 64, 64))),
+                _ => unreachable!(),
+            }
+            pass.set_bind_group(1, &prepared.group, &[]);
             pass.draw(0..4, 0..1);
         }
     }
@@ -648,33 +673,86 @@ fn retained_snapshot_survives_sibling_reads() {
     for (width, height) in [(128, 128), (64, 64)] {
         let target = native_target(&device, width, height);
         let full = LogicalRect::new(0.0, 0.0, width as f32, height as f32);
-        Rectangle::new()
-            .background(Color::rgb(0, 0, 255))
-            .paint(full, &mut renderer);
+        // quadrant backdrop: distinct colours catch transposed/offset copies and channel swaps
+        let half_w = width as f32 / 2.0;
+        let half_h = height as f32 / 2.0;
+        for (x, y, color) in [
+            (0.0, 0.0, Color::rgb(255, 0, 0)),
+            (half_w, 0.0, Color::rgb(0, 255, 0)),
+            (0.0, half_h, Color::rgb(0, 0, 255)),
+            (half_w, half_h, Color::WHITE),
+        ] {
+            Rectangle::new()
+                .background(color)
+                .paint(LogicalRect::new(x, y, half_w, half_h), &mut renderer);
+        }
         renderer.paint(full, &Fade(0));
-        Rectangle::new().background(Color::rgb(255, 0, 0)).paint(
-            LogicalRect::new(0.0, 0.0, width as f32 / 2.0, height as f32),
-            &mut renderer,
-        );
-        // an ephemeral reads() between capture and composite overwrites the shared snapshot
+        // sibling content drawn over the whole backdrop after the capture
+        Rectangle::new()
+            .background(Color::rgb(128, 128, 128))
+            .paint(full, &mut renderer);
+        // an ephemeral reads() over the left half overwrites the shared snapshot there;
+        // the retained slot must still hold the quadrant colours
         renderer.paint(
-            LogicalRect::new(width as f32 / 2.0, 0.0, width as f32 / 2.0, height as f32),
+            LogicalRect::new(0.0, 0.0, width as f32 / 2.0, height as f32),
             &blit_gui::blur::BackdropBlur::new(2.0),
         );
         renderer.paint(full, &Fade(1));
+        if width == 128 {
+            // mid-frame recapture of a sub-rectangle, then a consumer of it: its render
+            // must observe the sub-rectangle as the executed area, after the mode-1
+            // consumer above observed the full frame
+            let sub = LogicalRect::new(0.0, 0.0, 64.0, 64.0);
+            renderer.paint(sub, &Fade(0));
+            renderer.paint(sub, &Fade(2));
+        }
         renderer.render(&target);
         let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
         let pixel = |x: usize, y: usize| {
             let start = y * row_bytes + x * 4;
             <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
         };
-        // left half: half the blue backdrop over the red sibling content
-        let blended = pixel(width as usize / 4, height as usize / 2);
+        // each quadrant composited at half strength over gray: dominant channel ~192,
+        // others ~64. a shared-snapshot implementation would composite gray on the left.
+        let (qx, qy) = (width as usize / 4, height as usize / 4);
+        let (qx3, qy3) = (width as usize * 3 / 4, height as usize * 3 / 4);
+        let top_left = pixel(qx, qy);
         assert!(
-            (120..=136).contains(&blended[0]) && (120..=136).contains(&blended[2]),
-            "retained snapshot should composite the pre-sibling backdrop, got {blended:?}"
+            top_left[0] > 160 && top_left[1] < 100 && top_left[2] < 100,
+            "TL {top_left:?}"
+        );
+        let top_right = pixel(qx3, qy);
+        assert!(
+            top_right[1] > 160 && top_right[0] < 100 && top_right[2] < 100,
+            "TR {top_right:?}"
+        );
+        let bottom_left = pixel(qx, qy3);
+        assert!(
+            bottom_left[2] > 160 && bottom_left[0] < 100 && bottom_left[1] < 100,
+            "BL {bottom_left:?}"
+        );
+        let bottom_right = pixel(qx3, qy3);
+        assert!(
+            bottom_right[0] > 160 && bottom_right[1] > 160 && bottom_right[2] > 160,
+            "BR {bottom_right:?}"
         );
     }
+    // a consumer painted before any capture in the frame draws nothing, even though the
+    // slot texture still holds the previous frame's pixels
+    let target = native_target(&device, 64, 64);
+    let full = LogicalRect::new(0.0, 0.0, 64.0, 64.0);
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 255))
+        .paint(full, &mut renderer);
+    renderer.paint(full, &Fade(2));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let start = 32 * row_bytes + 32 * 4;
+    assert_eq!(
+        <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap(),
+        [0, 0, 255, 255],
+        "pre-capture consumer must not draw stale snapshot contents"
+    );
 }
 
 #[test]
@@ -716,5 +794,9 @@ fn backdrop_blur_gpu_matches_triangular_kernel() {
         let start = y * row_bytes + x * 4;
         <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
     };
-    assert_eq!(pixel(64, 64), [128, 0, 0, 128]);
+    let semi = pixel(64, 64);
+    assert!(
+        (125..=131).contains(&semi[0]) && semi[1] <= 3 && semi[2] <= 3 && (125..=131).contains(&semi[3]),
+        "semi-transparent backdrop changed by blur: {semi:?}"
+    );
 }

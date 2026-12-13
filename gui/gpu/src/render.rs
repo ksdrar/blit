@@ -59,8 +59,10 @@ pub trait Render: Sized + 'static {
     ///
     /// the copy happens at this command's position in display-list order, before the
     /// command draws, and is recorded whether or not prepare returns a draw (a
-    /// capture-only command may return None from prepare). the slot stays valid until it
-    /// is captured again or the frame ends; sampling a slot in the same call that
+    /// capture-only command may return None from prepare), provided the declaring command
+    /// itself is visible (not fully clipped away). an empty or off-screen region captures
+    /// nothing and does not disturb the slot's previous contents. the slot stays valid
+    /// until it is captured again or the frame ends; sampling a slot in the same call that
     /// captures it sees the new copy (the framebuffer as of before this command drew)
     fn capture(&self, _: &Self::Input, _: PhysicalRect) -> Option<Capture> {
         None
@@ -108,9 +110,9 @@ impl PrepareContext<'_> {
     /// for the slot was already recorded earlier in display-list order
     ///
     /// bind groups made from the view must live in Prepared state, not in persistent
-    /// renderer state: slot textures are recreated when the frame size changes. pixels
-    /// are linear premultiplied output-format texels at framebuffer coordinates, sampled
-    /// with textureLoad (the texture layout is not filterable)
+    /// renderer state: slot textures are recreated lazily at the first capture of a frame
+    /// at a new size. pixels are linear premultiplied output-format texels at framebuffer
+    /// coordinates, sampled with textureLoad (the texture layout is not filterable)
     pub fn snapshot(&self, slot: u32) -> Option<(&wgpu::TextureView, PhysicalRect)> {
         self.renderer
             .snapshots
@@ -169,17 +171,19 @@ impl DrawContext<'_> {
             .reads(input, bounds)
             .map(|area| area.intersection(screen).unwrap_or_default());
         let capture = state.value.capture(input, bounds).and_then(|capture| {
-            assert!(
-                capture.slot < MAX_SNAPSHOTS,
-                "snapshot slot {} exceeds the maximum of {MAX_SNAPSHOTS}",
-                capture.slot
-            );
             let area = capture.area.intersection(screen).unwrap_or_default();
             (area.width > 0 && area.height > 0).then_some(Capture {
                 area,
                 slot: capture.slot,
             })
         });
+        if let Some(capture) = capture {
+            assert!(
+                capture.slot < MAX_SNAPSHOTS,
+                "snapshot slot {} exceeds the maximum of {MAX_SNAPSHOTS}",
+                capture.slot
+            );
+        }
         if context.reads.is_some() || capture.is_some() {
             context.renderer.effects(context.size);
         }
@@ -243,6 +247,8 @@ pub struct RenderContext<'a> {
     pub(super) binding: &'a wgpu::BindGroup,
     pub(super) timestamps: Option<ActivePass>,
     pub(super) snapshots: &'a [Option<Snapshot>],
+    // per-slot areas whose captures have executed so far in this frame, in execution order
+    pub(super) executed: Vec<Option<PhysicalRect>>,
 }
 
 impl RenderContext<'_> {
@@ -287,13 +293,17 @@ impl RenderContext<'_> {
     }
 
     /// retained snapshot view and the region captured into it this frame, if a capture
-    /// for the slot already executed earlier in display-list order; see
-    /// PrepareContext::snapshot for lifetime and sampling conventions
+    /// for the slot already executed earlier in display-list order; the area is the one
+    /// most recently executed, which may differ from PrepareContext::snapshot's
+    /// record-time area after a mid-frame recapture. see PrepareContext::snapshot for
+    /// lifetime and sampling conventions
     pub fn snapshot(&self, slot: u32) -> Option<(&wgpu::TextureView, PhysicalRect)> {
-        self.snapshots
+        let area = self.executed.get(slot as usize).copied().flatten()?;
+        let snapshot = self
+            .snapshots
             .get(slot as usize)
-            .and_then(|snapshot| snapshot.as_ref())
-            .and_then(|snapshot| snapshot.valid_area.map(|area| (&snapshot.view, area)))
+            .and_then(|snapshot| snapshot.as_ref())?;
+        Some((&snapshot.view, area))
     }
 }
 
@@ -497,3 +507,48 @@ impl Renderer {
 }
 
 pub(crate) type Replay = fn(usize, &mut DrawContext<'_>);
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn noop_renderer() -> Renderer {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let text = blit_text_parley::Backend::new(blit_text_parley::parley::FontContext {
+            collection: blit_text_parley::parley::fontique::Collection::new(
+                blit_text_parley::parley::fontique::CollectionOptions {
+                    shared: false,
+                    system_fonts: false,
+                },
+            ),
+            source_cache: Default::default(),
+        });
+        Renderer::new(
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Box::new(text),
+            crate::RendererConfig::default(),
+        )
+    }
+
+    #[test]
+    fn snapshot_texture_recreates_on_resize_and_resets_validity() {
+        let mut renderer = noop_renderer();
+        let snapshot = renderer.snapshot_texture(3, [8, 8]);
+        snapshot.valid_area = Some(PhysicalRect::new(0, 0, 8, 8));
+        assert_eq!(snapshot.texture.size().width, 8);
+        // sparse slots stay unallocated
+        assert_eq!(renderer.snapshots.len(), 4);
+        assert!(renderer.snapshots[1].is_none());
+        let snapshot = renderer.snapshot_texture(3, [16, 16]);
+        assert_eq!(snapshot.texture.size().width, 16);
+        assert_eq!(snapshot.valid_area, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the maximum")]
+    fn snapshot_slot_cap_panics() {
+        noop_renderer().snapshot_texture(MAX_SNAPSHOTS, [8, 8]);
+    }
+}

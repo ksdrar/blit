@@ -14,17 +14,29 @@ impl Paint<BackdropBlur> for Renderer {
         if !blur.radius.is_finite() || blur.radius <= 0.0 {
             return;
         }
-        let radius = (blur.radius * self.scale).round();
-        if radius <= 0.0 {
-            return;
-        }
-        let radius = radius.min(MAX_PHYSICAL_RADIUS as f32) as u32;
-        self.record(bounds).push(radius as usize, draw);
+        // the logical radius is converted at replay time with the replay scale, so the
+        // kernel and the replayed bounds always share one scale
+        self.record(bounds).push(blur.radius.to_bits() as usize, draw);
     }
 }
 
 fn draw(radius: &usize, cx: &mut DrawContext<'_>) {
-    cx.render::<BlurRenderer>(&(*radius as u32));
+    if let Some(radius) = physical_radius(f32::from_bits(*radius as u32), cx.scale) {
+        cx.render::<BlurRenderer>(&radius);
+    }
+}
+
+/// converts a logical blur radius to the physical kernel radius: rounded at the replay
+/// scale, clamped to MAX_PHYSICAL_RADIUS, and None for radii that round to zero
+fn physical_radius(logical: f32, scale: f32) -> Option<u32> {
+    if !logical.is_finite() || logical <= 0.0 {
+        return None;
+    }
+    let radius = (logical * scale).round();
+    if radius <= 0.0 {
+        return None;
+    }
+    Some(radius.min(MAX_PHYSICAL_RADIUS as f32) as u32)
 }
 
 /// the bounds widened by the blur radius on every side, saturating at the frame edges;
@@ -52,6 +64,8 @@ struct Prepared {
     horizontal_textures: wgpu::BindGroup,
     vertical_textures: wgpu::BindGroup,
     expanded: PhysicalRect,
+    intermediate: wgpu::TextureView,
+    size: [u32; 2],
 }
 
 #[repr(C)]
@@ -211,6 +225,8 @@ impl Render for BlurRenderer {
         });
         let screen = PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32);
         Some(Prepared {
+            intermediate: intermediate.clone(),
+            size: cx.size,
             params,
             // the horizontal pass only samples binding 0: binding 1 must not reference the
             // intermediate texture it renders into (conflicting usages in one pass)
@@ -223,10 +239,8 @@ impl Render for BlurRenderer {
     }
 
     fn render(&mut self, prepared: &[Prepared], cx: &mut RenderContext<'_>) {
-        let Some((_, intermediate)) = self.intermediate.as_ref() else {
-            return;
-        };
         for prepared in prepared {
+            let intermediate = &prepared.intermediate;
             // horizontal pass over the fully expanded rect, ignoring clip: the vertical
             // pass mixes by clip coverage, and its edge texels sample intermediate pixels
             // from outside the rounded clip, like the CPU span mixing
@@ -249,6 +263,7 @@ impl Render for BlurRenderer {
                 pass.set_bind_group(0, binding, &[]);
                 pass.set_bind_group(1, &prepared.params, &[]);
                 pass.set_bind_group(2, &prepared.horizontal_textures, &[]);
+                pass.set_viewport(0.0, 0.0, prepared.size[0] as f32, prepared.size[1] as f32, 0.0, 1.0);
                 pass.set_scissor_rect(
                     prepared.expanded.x.max(0) as u32,
                     prepared.expanded.y.max(0) as u32,
@@ -337,11 +352,23 @@ mod test {
     fn invalid_radii_record_nothing() {
         let (device, _, mut renderer) = renderer();
         let target = target(&device, 8);
-        for radius in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        for radius in [0.0, -1.0, f32::NAN, f32::INFINITY, 0.4] {
             renderer.paint(blit::LogicalRect::new(0.0, 0.0, 8.0, 8.0), &BackdropBlur::new(radius));
         }
         renderer.render(&target);
         assert_eq!(renderer.batch_count(), 0, "invalid radii must not record a blur call");
+    }
+
+    #[test]
+    fn physical_radius_rounds_clamps_and_rejects() {
+        use super::physical_radius;
+        assert_eq!(physical_radius(2.0, 1.0), Some(2));
+        assert_eq!(physical_radius(2.0, 2.0), Some(4));
+        assert_eq!(physical_radius(9999.0, 1.0), Some(super::MAX_PHYSICAL_RADIUS));
+        assert_eq!(physical_radius(0.4, 1.0), None);
+        assert_eq!(physical_radius(0.0, 1.0), None);
+        assert_eq!(physical_radius(-1.0, 1.0), None);
+        assert_eq!(physical_radius(f32::NAN, 1.0), None);
     }
 
     #[test]
