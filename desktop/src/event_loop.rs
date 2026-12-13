@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use blit::{
     LogicalPoint,
@@ -17,7 +20,7 @@ use winit::{
 
 use crate::{
     Application, EventLoopProxy, GraphicsError, RunError, TaskScope,
-    core::{Core, Flow, Wake},
+    core::{Core, Flow, UNPRESENTED_BUILD_GRACE, Wake},
 };
 
 pub enum Event<T> {
@@ -122,6 +125,7 @@ impl<A: Application> Session<A> {
                         window,
                         cursor: None,
                         error: None,
+                        stalled_redraw_since: None,
                     })
                 };
                 match setup() {
@@ -197,6 +201,9 @@ struct Runner<A: Application> {
     window: Arc<Window>,
     cursor: Option<PhysicalPosition<f64>>,
     error: Option<RunError>,
+    // when work was first seen waiting on a presenting redraw that did not arrive;
+    // reset whenever an unpresented build runs
+    stalled_redraw_since: Option<Instant>,
 }
 
 impl<A: Application> Runner<A> {
@@ -206,7 +213,18 @@ impl<A: Application> Runner<A> {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        // a presenting redraw supersedes any stall clock: work it leaves behind (settle
+        // frames, re-requested frames) starts the grace from here, not from before it
+        self.stalled_redraw_since = None;
         match self.core.redraw() {
+            Ok(Flow::Quit) => event_loop.exit(),
+            Ok(Flow::Continue) => {}
+            Err(error) => self.fail(event_loop, error),
+        }
+    }
+
+    fn redraw_unpresented(&mut self, event_loop: &ActiveEventLoop) {
+        match self.core.redraw_unpresented() {
             Ok(Flow::Quit) => event_loop.exit(),
             Ok(Flow::Continue) => {}
             Err(error) => self.fail(event_loop, error),
@@ -416,13 +434,49 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match self.core.next_wake() {
+        // RedrawRequested is dispatched before this callback, so stalled work still queued
+        // here was not presented: on Wayland winit withholds it while a frame callback is
+        // outstanding, and a DPMS-off output answers no frame callbacks at all. Give the
+        // presenting redraw a grace period, then run the application without presenting so
+        // queued input and due timers are not gated on presentation; the paint is discarded
+        // and the built tree is presented by a later RedrawRequested
+        if self.core.has_stalled_work() {
+            let now = Instant::now();
+            let stalled_since = match self.stalled_redraw_since {
+                Some(since) => since,
+                None => {
+                    self.window.request_redraw();
+                    self.stalled_redraw_since = Some(now);
+                    now
+                }
+            };
+            if stalled_since.elapsed() >= UNPRESENTED_BUILD_GRACE {
+                self.redraw_unpresented(event_loop);
+                // stamp after the build so a slow build cannot leave the deadline in the
+                // past, and clear when the build consumed the stalled work: the pending
+                // frame callback alone will wake the loop to present the built tree
+                self.stalled_redraw_since = self.core.has_stalled_work().then_some(Instant::now());
+            }
+        } else {
+            self.stalled_redraw_since = None;
+        }
+        // wake for the grace expiry while stalled so the check above runs again even when
+        // next_wake reports only a timer or retry deadline (or nothing, while deferred)
+        let stall_deadline = self.stalled_redraw_since.map(|since| since + UNPRESENTED_BUILD_GRACE);
+        let wake = match self.core.next_wake() {
             Wake::Redraw => {
                 self.window.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
+                stall_deadline
             }
-            Wake::Until(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-            Wake::Idle => event_loop.set_control_flow(ControlFlow::Wait),
+            Wake::Until(deadline) => Some(match stall_deadline {
+                Some(stall) => stall.min(deadline),
+                None => deadline,
+            }),
+            Wake::Idle => stall_deadline,
+        };
+        match wake {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }

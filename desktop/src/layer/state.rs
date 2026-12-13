@@ -43,7 +43,7 @@ use winit::dpi::PhysicalSize;
 use super::{LayerApp, LayerOutput, LayerSettings, LayerSettingsOverrides, OutputSelector, control, host::LayerHost};
 use crate::{
     EventLoopProxy, RunError, SurfaceHost, TaskScope,
-    core::{Core, Flow, Parked, Wake},
+    core::{Core, Flow, Parked, UNPRESENTED_BUILD_GRACE, Wake},
     event_loop::{Event, Waker},
 };
 
@@ -88,6 +88,9 @@ pub(super) struct Window<A: LayerApp> {
     pub(super) axis_active: bool,
     // identifies this window instance while its slot may be reused
     pub(super) generation: u64,
+    // when unpresented work was first seen waiting on a frame callback that did not
+    // arrive (for example while the output is DPMS-off); reset by unpresented builds
+    pub(super) stalled_redraw_since: Option<Instant>,
 }
 
 impl<A: LayerApp> Window<A> {
@@ -321,37 +324,74 @@ impl<A: LayerApp> State<A> {
             return Ok(false);
         }
         let mut wake: Option<Duration> = None;
+        let now = Instant::now();
         for window in self.inner.windows.iter().flatten() {
             let Some(core) = window.core.as_ref() else {
                 continue;
             };
             let wake_kind = core.next_wake();
-            // Ready windows wake on pending work once a frame may present; AwaitingOutput
+            let can_present = window.host.as_ref().is_some_and(|host| host.can_present());
+            let forced = window.host.as_ref().is_some_and(|host| host.forced());
+            // a visible Ready window whose frame callback is outstanding still wakes: for
+            // timer and present-retry deadlines, and at the unpresented-build grace expiry
+            // while work waits on the callback (which a DPMS-off output never answers)
+            let stall_deadline = window.stalled_redraw_since.map(|since| since + UNPRESENTED_BUILD_GRACE);
+            let stalled = window.phase == SurfacePhase::Ready && window.surface.visible && !can_present;
+            // Ready windows wake on pending work once a frame may present; a stalled visible
+            // window also wakes for pending work and its grace deadline; AwaitingOutput
             // windows additionally wake for a present-retry deadline while they blank
+            // pending build work counts, but a dirty frame alone does not: the frame
+            // callback event itself wakes dispatch to present it, so waking here would
+            // only poll at the grace cadence while stalled
             let candidate = match window.phase {
-                SurfacePhase::Ready => window.host.as_ref().is_some_and(|host| host.can_present()),
+                SurfacePhase::Ready => {
+                    can_present
+                        || (stalled
+                            && (stall_deadline.is_some()
+                                || core.has_pending_build()
+                                || matches!(wake_kind, Wake::Until(_))))
+                }
                 SurfacePhase::AwaitingOutput => {
-                    (window.host.as_ref().is_some_and(|host| host.can_present()) && !core.has_blanked())
-                        || matches!(wake_kind, Wake::Until(_))
+                    (can_present && !core.has_blanked()) || matches!(wake_kind, Wake::Until(_))
                 }
                 SurfacePhase::Settling => false,
             };
             if !candidate {
                 continue;
             }
-            match wake_kind {
+            // a stalled redraw waits out its grace instead of spinning on a zero timeout;
+            // tick records the stall start, so an unrecorded stall waits a full grace here
+            let offer = match wake_kind {
+                Wake::Redraw if stalled && forced => Some(Duration::ZERO),
+                Wake::Redraw if stalled => Some(
+                    stall_deadline
+                        .map(|deadline| deadline.saturating_duration_since(now))
+                        .unwrap_or(UNPRESENTED_BUILD_GRACE),
+                ),
                 Wake::Redraw => {
                     wake = Some(Duration::ZERO);
                     break;
                 }
                 Wake::Until(instant) => {
-                    let due = instant.checked_duration_since(Instant::now());
-                    wake = Some(match wake {
-                        Some(current) => current.min(due.unwrap_or(Duration::ZERO)),
-                        None => due.unwrap_or(Duration::ZERO),
-                    });
+                    let due = instant.checked_duration_since(now).unwrap_or(Duration::ZERO);
+                    Some(match stall_deadline {
+                        Some(stall) if stalled => due.min(stall.saturating_duration_since(now)),
+                        _ => due,
+                    })
                 }
-                Wake::Idle => {}
+                // a deferred window reporting Idle with build work pending has no
+                // recorded stall yet: probe after one grace so tick can record it
+                Wake::Idle => match stall_deadline {
+                    Some(stall) if stalled => Some(stall.saturating_duration_since(now)),
+                    _ if stalled => Some(UNPRESENTED_BUILD_GRACE),
+                    _ => None,
+                },
+            };
+            if let Some(offer) = offer {
+                wake = Some(match wake {
+                    Some(current) => current.min(offer),
+                    None => offer,
+                });
             }
         }
         // the shorter of the next app deadline and the caller's timeout; `None` means no limit
@@ -691,6 +731,7 @@ impl<A: LayerApp> Inner<A> {
             first_configure: true,
             axis_active: false,
             generation,
+            stalled_redraw_since: None,
         });
     }
 
@@ -1237,6 +1278,8 @@ impl<A: LayerApp> Inner<A> {
             };
             let can_present = window.host.as_ref().is_some_and(|host| host.can_present());
             if window.phase != SurfacePhase::Ready {
+                // a stall clock must not survive into a later Ready episode on a new surface
+                window.stalled_redraw_since = None;
                 if window.phase == SurfacePhase::AwaitingOutput
                     && can_present
                     && let Some(core) = &mut window.core
@@ -1247,27 +1290,61 @@ impl<A: LayerApp> Inner<A> {
                 }
                 continue;
             }
-            let force = window.host.as_ref().is_some_and(|host| host.take_force());
-            // next_wake alone decides: it covers pending frames, inputs and timers, and
-            // honours the present-retry deadline, which a redraw flag would bypass
-            if (can_present || force)
-                && let Some(core) = &mut window.core
-                && matches!(core.next_wake(), Wake::Redraw)
-            {
-                match core.redraw() {
-                    Ok(Flow::Quit) => self.exit = true,
-                    Err(error) => return Err(error),
-                    Ok(Flow::Continue) => {}
+            // wants_present decides: it covers pending frames, inputs, timers, and an
+            // unpresented frame, and honours the present-retry deadline, which a redraw
+            // flag would bypass. force is only consumed when actually presenting
+            let forced = window.host.as_ref().is_some_and(|host| host.forced());
+            let wants_present = window.core.as_ref().is_some_and(|core| core.wants_present());
+            let mut presented_attempt = false;
+            if (can_present || forced) && wants_present {
+                if let Some(host) = &window.host {
+                    host.take_force();
+                }
+                presented_attempt = true;
+                if let Some(core) = window.core.as_mut() {
+                    match core.redraw() {
+                        Ok(Flow::Quit) => self.exit = true,
+                        Err(error) => return Err(error),
+                        Ok(Flow::Continue) => {}
+                    }
                 }
             } else if !window.surface.visible
                 && let Some(core) = &mut window.core
                 && core.has_pending_work()
             {
-                match core.redraw_hidden() {
+                match core.redraw_unpresented() {
                     Ok(Flow::Quit) => self.exit = true,
                     Err(error) => return Err(error),
                     Ok(Flow::Continue) => {}
                 }
+            }
+            // a visible window whose frame callback is outstanding cannot present, and a
+            // DPMS-off output answers none at all: run the application without presenting
+            // once the work has waited out the grace, so input and timers are not gated on
+            // presentation. the built tree is presented when the callback arrives. skipped
+            // after a presenting attempt this tick, whose settle work is not a stall
+            if presented_attempt {
+                window.stalled_redraw_since = None;
+            } else if window.surface.visible && !can_present {
+                let pending = window.core.as_mut().is_some_and(|core| core.has_stalled_work());
+                if pending && let Some(core) = window.core.as_mut() {
+                    let now = Instant::now();
+                    let stalled_since = *window.stalled_redraw_since.get_or_insert(now);
+                    if stalled_since.elapsed() >= UNPRESENTED_BUILD_GRACE {
+                        match core.redraw_unpresented() {
+                            Ok(Flow::Quit) => self.exit = true,
+                            Err(error) => return Err(error),
+                            Ok(Flow::Continue) => {}
+                        }
+                        // stamp after the build, and clear when it consumed the stalled
+                        // work: the frame callback alone wakes dispatch to present it
+                        window.stalled_redraw_since = core.has_stalled_work().then_some(Instant::now());
+                    }
+                } else {
+                    window.stalled_redraw_since = None;
+                }
+            } else {
+                window.stalled_redraw_since = None;
             }
         }
         // a hidden build may have asked to show the window again

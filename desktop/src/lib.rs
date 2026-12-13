@@ -129,6 +129,13 @@ pub trait Application: Sized + 'static {
     fn input(&mut self, input: Self::Input);
 
     /// builds the ui for a frame
+    ///
+    /// build may also run without its frame being presented, when presentation is
+    /// throttled (for example while the output is DPMS-off) or the window is hidden or
+    /// occluded: queued inputs and one-shot timer edges are consumed by that build and a
+    /// later presenting build receives Input::None, so build must not rely on presenting
+    /// every build or on per-presented-frame edges, and side effects in build (paste or
+    /// frame requests, task spawns) must tolerate repeating while presentation is stalled
     fn build(&mut self, ui: blit::Ui<'_, Self::Context>);
 }
 

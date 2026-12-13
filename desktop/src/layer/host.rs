@@ -79,6 +79,11 @@ impl LayerHost {
         self.force.swap(false, Ordering::AcqRel)
     }
 
+    /// whether a forced present is waiting, without consuming it
+    pub fn forced(&self) -> bool {
+        self.force.load(Ordering::Acquire)
+    }
+
     pub fn frame_done(&self) {
         self.frame_pending.store(false, Ordering::Release);
         self.frame_ready.store(true, Ordering::Release);

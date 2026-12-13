@@ -18,6 +18,12 @@ use crate::{
 
 const PRESENT_RETRY: Duration = Duration::from_millis(100);
 
+/// how long a redraw may remain throttled by the compositor before the application is run
+/// without presenting; long enough to cover a normal frame interval, short enough that
+/// input and timers stay responsive while presentation is stalled (for example while an
+/// output is DPMS-off and answers no frame callbacks)
+pub(crate) const UNPRESENTED_BUILD_GRACE: Duration = Duration::from_millis(100);
+
 /// the frame driver shared by the winit window driver and the layer driver
 pub(crate) struct Core<A: Application> {
     app: A,
@@ -36,6 +42,10 @@ pub(crate) struct Core<A: Application> {
     retry_at: Option<Instant>,
     occluded: bool,
     suspended: bool,
+    // a build ran whose paint was never presented (an unpresented build, a failed or
+    // cancelled present); the next presenting redraw must rebuild and present it even if
+    // no input, frame request, or timer is pending any more
+    built_unpresented: bool,
     // whether a blank frame has been presented for the current host surface
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     blanked: bool,
@@ -124,6 +134,7 @@ impl<A: Application> Core<A> {
             retry_at: None,
             occluded: false,
             suspended: false,
+            built_unpresented: false,
             #[cfg(all(feature = "layer-shell", target_os = "linux"))]
             blanked: false,
         };
@@ -358,14 +369,67 @@ impl<A: Application> Core<A> {
         }
     }
 
-    /// whether input or a redraw is waiting
+    /// whether input or a frame request is waiting, ignoring timers
     ///
-    /// unlike next_wake this ignores the presentation state, so a hidden window can still run
-    /// the application for pending work. timers are deliberately excluded: a hidden window is
-    /// quiescent and only runs in response to real input or an explicit frame request.
-    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    /// unlike next_wake this ignores the presentation state, so a hidden or occluded window
+    /// can still run the application for pending work. timers are deliberately excluded: a
+    /// hidden window is quiescent and only runs in response to real input or an explicit
+    /// frame request. paste and quit work still reach this predicate because delivering
+    /// them requests a frame (handle_event, request_quit)
     pub(crate) fn has_pending_work(&self) -> bool {
         !self.inputs.is_empty() || self.tree.has_pending_redraw()
+    }
+
+    /// whether queued input, a frame request, or a due timer would make a build run
+    /// anything, ignoring paste and quit (which arrive with a frame request)
+    pub(crate) fn has_pending_build(&self) -> bool {
+        !self.inputs.is_empty()
+            || self.tree.has_pending_redraw()
+            || self
+                .tree
+                .next_timer_deadline()
+                .is_some_and(|deadline| self.started_at.elapsed() >= deadline)
+    }
+
+    /// whether a build would run anything: queued inputs, a requested frame, a due timer,
+    /// a pending paste, or a quit request
+    ///
+    /// this mirrors the build-work check in Core::redraw (which additionally defers while
+    /// the window cannot render at all). unlike next_wake it ignores the presentation
+    /// state, so callers can tell work that is merely waiting for a throttled presentation
+    /// (for example a Wayland frame callback answered late, or never while the output is
+    /// DPMS-off) from work that has already been presented
+    pub(crate) fn has_unpresented_work(&mut self) -> bool {
+        self.has_pending_build() || self.context.as_mut().pending_paste.is_some() || self.context.as_mut().quit
+    }
+
+    /// whether a presenting redraw should run now: pending build work or an unpresented
+    /// frame, honouring the present-retry deadline while deferred
+    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
+    pub(crate) fn wants_present(&self) -> bool {
+        matches!(self.next_wake(), Wake::Redraw)
+            || (self.built_unpresented && self.retry_at.is_none_or(|deadline| deadline <= Instant::now()))
+    }
+
+    /// whether unpresented work is stalled on presentation (as opposed to merely queued
+    /// behind a presenting redraw that has not run yet)
+    ///
+    /// a suspended or zero-size window never builds unpresented, and an occluded window
+    /// matches hidden-window behaviour: it runs for input and frame requests, but its
+    /// timers stay quiescent until it is visible again
+    pub(crate) fn has_stalled_work(&mut self) -> bool {
+        if self.suspended {
+            return false;
+        }
+        let size = self.host.physical_size();
+        if size.width == 0 || size.height == 0 {
+            return false;
+        }
+        if self.occluded {
+            self.has_pending_work()
+        } else {
+            self.has_unpresented_work()
+        }
     }
 
     /// builds and lays out the tree for the queued inputs, then services a paste request;
@@ -404,19 +468,28 @@ impl<A: Application> Core<A> {
         Flow::Continue
     }
 
-    /// runs the application for pending work while its surface is hidden
+    /// runs the application for pending work without presenting a frame
     ///
     /// builds and lays out the tree and discards the paint commands without presenting, so
     /// the app can react to events (for example by showing the window again) without driving
-    /// visual frames
-    #[cfg(all(feature = "layer-shell", target_os = "linux"))]
-    pub(crate) fn redraw_hidden(&mut self) -> Result<Flow, RunError> {
-        let scale = self.scale().max(f32::EPSILON);
+    /// visual frames. used for hidden layer surfaces, and by both drivers when a presenting
+    /// redraw is throttled by the compositor so input and timers are not gated on
+    /// presentation. the built tree is remembered (built_unpresented) so a later presenting
+    /// redraw rebuilds and presents it instead of discarding the update. a suspended or
+    /// zero-size window does not build, except that a quit request still builds (mirroring
+    /// Core::redraw) so it is not stranded
+    pub(crate) fn redraw_unpresented(&mut self) -> Result<Flow, RunError> {
+        let quit = self.context.as_mut().quit;
         let physical = self.host.physical_size();
+        if !quit && (self.suspended || physical.width == 0 || physical.height == 0) {
+            return Ok(Flow::Continue);
+        }
+        let scale = self.scale().max(f32::EPSILON);
         let info = FrameInfo::new(Size::new(physical.width as f32 / scale, physical.height as f32 / scale));
         if matches!(self.build(info), Flow::Quit) {
             return Ok(Flow::Quit);
         }
+        self.built_unpresented = true;
         // paint releases retained values, but its commands are never presented: drop them so
         // the renderer's display list is empty between hidden frames
         self.tree.paint(&mut self.context, |_, _, _| {}, |_| {});
@@ -436,7 +509,10 @@ impl<A: Application> Core<A> {
         }
         let now = self.started_at.elapsed();
         let deadline = self.tree.next_timer_deadline();
-        if self.tree.has_pending_redraw() || deadline.is_some_and(|deadline| deadline <= now) || !self.inputs.is_empty()
+        if self.tree.has_pending_redraw()
+            || deadline.is_some_and(|deadline| deadline <= now)
+            || !self.inputs.is_empty()
+            || self.built_unpresented
         {
             Wake::Redraw
         } else if let Some(deadline) = deadline {
@@ -498,14 +574,7 @@ impl<A: Application> Core<A> {
             self.retry_at = None;
             return Ok(Flow::Continue);
         }
-        let time = self.started_at.elapsed();
-        let timer_due = self.tree.next_timer_deadline().is_some_and(|deadline| time >= deadline);
-        if self.inputs.is_empty()
-            && !self.tree.has_pending_redraw()
-            && !timer_due
-            && self.context.as_mut().pending_paste.is_none()
-            && !self.context.as_mut().quit
-        {
+        if !self.has_unpresented_work() && !self.built_unpresented {
             return Ok(Flow::Continue);
         }
         let scale = self.scale().max(f32::EPSILON);
@@ -514,6 +583,7 @@ impl<A: Application> Core<A> {
             return Ok(Flow::Quit);
         }
         if !can_render {
+            self.built_unpresented = true;
             self.context.as_mut().profiler.cancel_frame();
             self.tree.request_frame();
             self.render_deferred = true;
@@ -529,6 +599,7 @@ impl<A: Application> Core<A> {
             .as_ref()
             .is_some_and(|layer| layer.pending_hide())
         {
+            self.built_unpresented = true;
             self.context.as_mut().profiler.cancel_frame();
             return Ok(Flow::Continue);
         }
@@ -551,7 +622,9 @@ impl<A: Application> Core<A> {
         if presented {
             self.context.as_mut().profiler.finish_frame();
             self.retry_at = None;
+            self.built_unpresented = false;
         } else {
+            self.built_unpresented = true;
             self.context.as_mut().profiler.cancel_frame();
             self.retry_at = self.retries_presents().then(|| Instant::now() + PRESENT_RETRY);
             self.tree.request_frame();
