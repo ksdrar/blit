@@ -20,6 +20,7 @@ pub struct View {
     dock: dock::Dock,
     knot: knot::View,
     tiles: tiles::View,
+    blur: bool,
 }
 
 impl View {
@@ -29,13 +30,20 @@ impl View {
         stage.insert(Rectangle::new().background(colors::TRACK));
         self.dock.build(
             stage.child().ui(),
-            &[
-                ("custom shader", 0),
-                (knot::View::TITLE, 1),
-                (tiles::View::TITLE, 2),
-                ("backdrop", 3),
-            ],
-            |_, _| {},
+            &[("custom shader", 0), (knot::View::TITLE, 1), (tiles::View::TITLE, 2)],
+            |ui, selected| {
+                if selected == 1 || selected == 2 {
+                    let mut row = ui
+                        .layout(flex::row().gap(sz::SM).align(Align::Center))
+                        .pad(Sides::new().left(sz::SM));
+                    row.child()
+                        .item(flex::item().width(1.0).height(24.0))
+                        .insert(Rectangle::new().background(LinearGradient::new(&colors::RIM).angle(90.0)));
+                    if button(row.child().ui(), "blur", self.blur) {
+                        self.blur = !self.blur;
+                    }
+                }
+            },
         );
         if self.dock.selected == 0 {
             let phase = self.dock.phase;
@@ -43,31 +51,30 @@ impl View {
         } else {
             match self.dock.selected {
                 1 => self.knot.build(stage.child().ui(), self.dock.phase),
-                2 => self.tiles.build(stage.child().ui(), self.dock.phase),
-                _ => {
-                    stage.insert(Rectangle::new().background(LinearGradient::new(&colors::BUTTON).angle(45.0)));
-                    let stage_id = stage.id();
-                    let mut panel = stage
-                        .child()
-                        .place(
-                            stage_id,
-                            absolute::place()
-                                .target_anchor(Anchor::Center)
-                                .child_anchor(Anchor::Center)
-                                .width(220.0)
-                                .height(96.0),
-                        )
-                        .layout(flex::column().justify(Justify::End))
-                        .pad(sz::LG);
-                    panel.clip();
-                    panel.insert(BackdropBlur::new(8.0));
-                    panel.insert(Rectangle::new().border(Border::solid(1.0, colors::TEXT_DIM)));
-                    panel.child().insert(
-                        Text::new("8px backdrop blur").style(TextStyle::new().size(sz::SM).color(colors::TEXT)),
-                    );
-                    false
-                }
+                _ => self.tiles.build(stage.child().ui(), self.dock.phase),
             };
+        }
+        // mirror the CPU ribbons page: a toggled panel blurring the figure behind it
+        if self.blur && matches!(self.dock.selected, 1 | 2) {
+            let stage_id = stage.id();
+            let mut panel = stage
+                .child()
+                .place(
+                    stage_id,
+                    absolute::place()
+                        .target_anchor(Anchor::Center)
+                        .child_anchor(Anchor::Center)
+                        .width(220.0)
+                        .height(96.0),
+                )
+                .layout(flex::column().justify(Justify::End))
+                .pad(sz::LG);
+            panel.clip();
+            panel.insert(BackdropBlur::new(8.0));
+            panel.insert(Rectangle::new().border(Border::solid(1.0, colors::TEXT_DIM)));
+            panel
+                .child()
+                .insert(Text::new("8px backdrop blur").style(TextStyle::new().size(sz::SM).color(colors::TEXT)));
         }
         stage.insert(Rectangle::new().border(Border::solid(1.0, colors::BORDER)));
     }
