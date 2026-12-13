@@ -1,6 +1,16 @@
 use ::wgpu;
 use blit::{LogicalRect, Paint};
+use blit_gui::{
+    blur::BackdropBlur,
+    style::{Border, LinearGradient},
+    text::{Text, TextStyle},
+};
 use blit_wgpu::{PrepareContext, Render, RenderContext, Renderer};
+use blit_widget::layout::{
+    Justify,
+    absolute::{self, Anchor},
+    flex,
+};
 use bytemuck::{Pod, Zeroable};
 
 use super::*;
@@ -19,7 +29,12 @@ impl View {
         stage.insert(Rectangle::new().background(colors::TRACK));
         self.dock.build(
             stage.child().ui(),
-            &[("custom shader", 0), (knot::View::TITLE, 1), (tiles::View::TITLE, 2)],
+            &[
+                ("custom shader", 0),
+                (knot::View::TITLE, 1),
+                (tiles::View::TITLE, 2),
+                ("backdrop", 3),
+            ],
             |_, _| {},
         );
         if self.dock.selected == 0 {
@@ -28,7 +43,30 @@ impl View {
         } else {
             match self.dock.selected {
                 1 => self.knot.build(stage.child().ui(), self.dock.phase),
-                _ => self.tiles.build(stage.child().ui(), self.dock.phase),
+                2 => self.tiles.build(stage.child().ui(), self.dock.phase),
+                _ => {
+                    stage.insert(Rectangle::new().background(LinearGradient::new(&colors::BUTTON).angle(45.0)));
+                    let stage_id = stage.id();
+                    let mut panel = stage
+                        .child()
+                        .place(
+                            stage_id,
+                            absolute::place()
+                                .target_anchor(Anchor::Center)
+                                .child_anchor(Anchor::Center)
+                                .width(220.0)
+                                .height(96.0),
+                        )
+                        .layout(flex::column().justify(Justify::End))
+                        .pad(sz::LG);
+                    panel.clip();
+                    panel.insert(BackdropBlur::new(8.0));
+                    panel.insert(Rectangle::new().border(Border::solid(1.0, colors::TEXT_DIM)));
+                    panel.child().insert(
+                        Text::new("8px backdrop blur").style(TextStyle::new().size(sz::SM).color(colors::TEXT)),
+                    );
+                    false
+                }
             };
         }
         stage.insert(Rectangle::new().border(Border::solid(1.0, colors::BORDER)));

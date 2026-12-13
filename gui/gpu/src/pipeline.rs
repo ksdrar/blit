@@ -144,8 +144,25 @@ pub struct Effects {
 }
 
 pub enum Batch {
-    Draw { pipeline: Pipeline, start: u32, end: u32 },
+    Draw {
+        pipeline: Pipeline,
+        start: u32,
+        end: u32,
+    },
     Custom(usize),
+    /// copies a framebuffer region into a retained snapshot slot at this display-list position
+    Capture {
+        slot: u32,
+        area: crate::PhysicalRect,
+    },
+}
+
+/// a retained framebuffer snapshot: full-frame texture in the output format plus the
+/// region captured into it during the current frame (reset each frame)
+pub struct Snapshot {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub valid_area: Option<crate::PhysicalRect>,
 }
 
 pub struct StoredImage {

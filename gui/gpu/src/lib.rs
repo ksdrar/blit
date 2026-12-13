@@ -1,6 +1,7 @@
 //! wgpu renderer for `blit-gui`
 
 mod atlas;
+mod blur;
 mod clear;
 mod image;
 // todo: blit_gui::path::FramePath needs antialiased coverage rather than tessellated meshes
@@ -28,11 +29,11 @@ use bytemuck::Zeroable;
 use pipeline::{
     Batch, Clip, DRAW_TEXT, Effects, Frame, GlyphInstance, GradientStop, INITIAL_CLIPS, INITIAL_DRAWS, INITIAL_GLYPHS,
     INITIAL_INSTANCES, INITIAL_MESH_DATA, INITIAL_STOPS, INSET_SHADOW, Instance, MeshData, OUTSET_SHADOW, Pipeline,
-    StoredImage, data_bind_group, grow_buffer, image_axis, image_flag, physical_radii, physical_rect, premultiplied,
-    push_draw,
+    Snapshot, StoredImage, data_bind_group, grow_buffer, image_axis, image_flag, physical_radii, physical_rect,
+    premultiplied, push_draw,
 };
 use render::Replay;
-pub use render::{DrawContext, PrepareContext, Render, RenderContext};
+pub use render::{Capture, DrawContext, MAX_SNAPSHOTS, PrepareContext, Render, RenderContext};
 
 /// shared frame transform and rounded clip coverage for custom shaders
 pub const SHADER: &str = include_str!("clip.wgsl");
@@ -83,6 +84,7 @@ pub struct Renderer {
     renderers: Vec<render::ErasedRenderer>,
     calls: Vec<render::Call>,
     effects: Option<Effects>,
+    snapshots: Vec<Option<Snapshot>>,
     timestamps: Option<timestamp::Timestamps>,
 }
 
@@ -377,6 +379,7 @@ impl Renderer {
             renderers: Vec::new(),
             calls: Vec::new(),
             effects: None,
+            snapshots: Vec::new(),
             timestamps,
         }
     }
@@ -535,6 +538,9 @@ impl Renderer {
             self.clips.clear();
             self.stops.clear();
             self.batches.clear();
+            for snapshot in self.snapshots.iter_mut().flatten() {
+                snapshot.valid_area = None;
+            }
             self.clips.push(Clip::zeroed());
             self.glyphs.begin_frame();
 
@@ -656,7 +662,8 @@ impl Renderer {
                     .write_buffer(&self.stop_buffer, 0, bytemuck::cast_slice(&self.stops));
             }
 
-            let effects = self.calls.iter().any(|call| call.reads.is_some());
+            let effects = self.calls.iter().any(|call| call.reads.is_some())
+                || self.batches.iter().any(|batch| matches!(batch, Batch::Capture { .. }));
             if effects {
                 self.effects(frame_size);
             }
@@ -693,12 +700,43 @@ impl Renderer {
                 view,
                 binding: &self.bind_group,
                 timestamps: active_timestamps,
+                snapshots: &self.snapshots,
             };
             for batches in self
                 .batches
                 .chunk_by(|left, right| matches!((left, right), (Batch::Draw { .. }, Batch::Draw { .. })))
             {
-                if let [Batch::Custom(index)] = batches {
+                if let [Batch::Capture { slot, area }] = batches {
+                    let effect = effect.unwrap();
+                    let texture = &self.snapshots[*slot as usize].as_ref().unwrap().texture;
+                    context.encoder().copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &effect.target,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: area.x as u32,
+                                y: area.y as u32,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: area.x as u32,
+                                y: area.y as u32,
+                                z: 0,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: area.width as u32,
+                            height: area.height as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                } else if let [Batch::Custom(index)] = batches {
                     let call = &self.calls[*index];
                     if let Some(reads) = call.reads {
                         let effect = effect.unwrap();

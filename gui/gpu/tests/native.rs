@@ -2,7 +2,7 @@
 
 use std::{sync::mpsc, time::Duration};
 
-use blit::{HasFrameStore, LogicalRect, Paint, Rect, Size};
+use blit::{HasFrameStore, LogicalRect, Paint, PhysicalRect, Rect, Size};
 use blit_gui::{
     Context,
     color::Color,
@@ -17,7 +17,7 @@ use blit_text_parley::parley::{
     FontContext, FontFamilyName,
     fontique::{Blob, Collection, CollectionOptions, SourceCache},
 };
-use blit_wgpu::{Renderer, RendererConfig};
+use blit_wgpu::{Capture, DrawContext, PrepareContext, Render, RenderContext, Renderer, RendererConfig};
 
 #[test]
 fn renders_primitives_and_rebuilds_frames() {
@@ -444,4 +444,277 @@ fn profiles_gpu_pass_timestamps() {
             .unwrap();
     }
     assert!(profiler.stages()[0].stats.latest.is_some());
+}
+
+fn native_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer)> {
+    #[cfg(target_os = "linux")]
+    let backends = wgpu::Backends::VULKAN;
+    #[cfg(target_os = "macos")]
+    let backends = wgpu::Backends::METAL;
+    #[cfg(target_os = "windows")]
+    let backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    let text = blit_text_parley::Backend::default();
+    let renderer = Renderer::new(
+        device.clone(),
+        queue.clone(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        Box::new(text),
+        RendererConfig::default(),
+    );
+    Some((device, queue, renderer))
+}
+
+fn native_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("blit gpu snapshot test target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+fn readback_pixels(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Texture) -> (Vec<u8>, usize) {
+    let row_bytes = (target.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("blit gpu snapshot test readback"),
+        size: u64::from(row_bytes * target.height()),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: None,
+            },
+        },
+        target.size(),
+    );
+    let submission = queue.submit([encoder.finish()]);
+    let (sender, receiver) = mpsc::channel();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        sender.send(result).unwrap();
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: Some(Duration::from_secs(30)),
+        })
+        .unwrap();
+    receiver.recv().unwrap().unwrap();
+    let bytes = buffer.get_mapped_range(..).unwrap().to_vec();
+    (bytes, row_bytes as usize)
+}
+
+/// mode 0 captures the framebuffer into slot 0 without drawing; mode 1 composites half of
+/// the captured backdrop over the current framebuffer (premultiplied source-over)
+struct Fade(u32);
+
+impl Paint<Fade> for Renderer {
+    fn paint(&mut self, bounds: LogicalRect, fade: &Fade) {
+        self.record(bounds).push(fade.0, draw_fade);
+    }
+}
+
+fn draw_fade(mode: &u32, cx: &mut DrawContext<'_>) {
+    cx.render::<FadeRenderer>(mode);
+}
+
+struct FadeRenderer {
+    pipeline: wgpu::RenderPipeline,
+    texture_layout: wgpu::BindGroupLayout,
+}
+
+impl Render for FadeRenderer {
+    type Input = u32;
+    type Prepared = wgpu::BindGroup;
+
+    fn new(cx: &PrepareContext<'_>) -> Self {
+        let device = cx.device();
+        let texture_layout = cx.texture_layout().clone();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fade test shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                [
+                    blit_wgpu::SHADER,
+                    "@group(1) @binding(0) var snapshot: texture_2d<f32>;
+                     @vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                         let corners = array(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0));
+                         return vec4(corners[index], 0.0, 1.0);
+                     }
+                     @fragment fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+                         let backdrop = textureLoad(snapshot, vec2<i32>(position.xy), 0);
+                         return vec4(backdrop.rgb * 0.5, 0.5);
+                     }",
+                ]
+                .concat()
+                .into(),
+            ),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fade test pipeline"),
+            bind_group_layouts: &[Some(cx.layout()), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fade test pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: cx.format(),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            texture_layout,
+        }
+    }
+
+    fn prepare(&mut self, mode: &u32, cx: &mut PrepareContext<'_>) -> Option<wgpu::BindGroup> {
+        if *mode == 0 {
+            return None;
+        }
+        let (view, area) = cx.snapshot(0)?;
+        assert_eq!(area, PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32));
+        Some(cx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fade test snapshot"),
+            layout: &self.texture_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        }))
+    }
+
+    fn render(&mut self, prepared: &[wgpu::BindGroup], cx: &mut RenderContext<'_>) {
+        let pass = cx.pass();
+        pass.set_pipeline(&self.pipeline);
+        for group in prepared {
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    fn capture(&self, mode: &u32, bounds: PhysicalRect) -> Option<Capture> {
+        (*mode == 0).then_some(Capture { area: bounds, slot: 0 })
+    }
+}
+
+#[test]
+fn retained_snapshot_survives_sibling_reads() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    for (width, height) in [(128, 128), (64, 64)] {
+        let target = native_target(&device, width, height);
+        let full = LogicalRect::new(0.0, 0.0, width as f32, height as f32);
+        Rectangle::new()
+            .background(Color::rgb(0, 0, 255))
+            .paint(full, &mut renderer);
+        renderer.paint(full, &Fade(0));
+        Rectangle::new().background(Color::rgb(255, 0, 0)).paint(
+            LogicalRect::new(0.0, 0.0, width as f32 / 2.0, height as f32),
+            &mut renderer,
+        );
+        // an ephemeral reads() between capture and composite overwrites the shared snapshot
+        renderer.paint(
+            LogicalRect::new(width as f32 / 2.0, 0.0, width as f32 / 2.0, height as f32),
+            &blit_gui::blur::BackdropBlur::new(2.0),
+        );
+        renderer.paint(full, &Fade(1));
+        renderer.render(&target);
+        let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+        let pixel = |x: usize, y: usize| {
+            let start = y * row_bytes + x * 4;
+            <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
+        };
+        // left half: half the blue backdrop over the red sibling content
+        let blended = pixel(width as usize / 4, height as usize / 2);
+        assert!(
+            (120..=136).contains(&blended[0]) && (120..=136).contains(&blended[2]),
+            "retained snapshot should composite the pre-sibling backdrop, got {blended:?}"
+        );
+    }
+}
+
+#[test]
+fn backdrop_blur_gpu_matches_triangular_kernel() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let full = LogicalRect::new(0.0, 0.0, 128.0, 128.0);
+    let target = native_target(&device, 128, 128);
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let pixel = |x: usize, y: usize| {
+        let start = y * row_bytes + x * 4;
+        <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
+    };
+    // triangular kernel [1, 2, 3, 2, 1] / 9 across the black/white seam at x=64
+    let near = |actual: u8, expected: i32| (i32::from(actual) - expected).abs() <= 3;
+    assert!(near(pixel(63, 64)[0], 85), "got {:?}", pixel(63, 64));
+    assert!(near(pixel(64, 64)[0], 170), "got {:?}", pixel(64, 64));
+    assert_eq!(pixel(0, 64), [0, 0, 0, 255]);
+    assert_eq!(pixel(127, 64), [255, 255, 255, 255]);
+
+    // a uniform semi-transparent backdrop is unchanged by the blur (replace, not source-over)
+    Rectangle::new()
+        .background(Color::rgba(255, 0, 0, 128))
+        .paint(full, &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let pixel = |x: usize, y: usize| {
+        let start = y * row_bytes + x * 4;
+        <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
+    };
+    assert_eq!(pixel(64, 64), [128, 0, 0, 128]);
 }
