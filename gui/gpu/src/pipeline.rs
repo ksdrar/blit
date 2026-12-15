@@ -137,10 +137,15 @@ pub enum Pipeline {
 pub struct Effects {
     pub target: wgpu::Texture,
     pub view: wgpu::TextureView,
+    pub binding: Option<wgpu::BindGroup>,
+    pub pipeline: Option<wgpu::RenderPipeline>,
+    pub last_used: u64,
+}
+
+pub struct EffectSource {
     pub snapshot: wgpu::Texture,
     pub source: wgpu::TextureView,
-    pub binding: wgpu::BindGroup,
-    pub pipeline: wgpu::RenderPipeline,
+    pub last_used: u64,
 }
 
 pub enum Batch {
@@ -154,15 +159,29 @@ pub enum Batch {
     Capture {
         slot: SnapshotSlot,
         area: crate::PhysicalRect,
+        capture: usize,
     },
 }
 
-/// a retained framebuffer snapshot: full-frame texture in the output format plus the
+/// a retained framebuffer snapshot: area-sized texture in the output format plus the
 /// region captured into it during the current frame (reset each frame)
 pub struct Snapshot {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub valid_area: Option<crate::PhysicalRect>,
+    pub bytes: u64,
+    pub last_used: u64,
+    pub generation: u64,
+}
+
+/// stable per-capture snapshot handle for the execution pass, preserving the exact
+/// texture and region from a capture even if its slot is recaptured later in the frame
+pub struct CaptureRecord {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub area: crate::PhysicalRect,
+    pub texel_origin: [u32; 2],
+    pub generation: u64,
 }
 
 pub struct StoredImage {

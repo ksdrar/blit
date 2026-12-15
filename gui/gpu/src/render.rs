@@ -3,11 +3,15 @@ use std::{any::TypeId, ops::Range, ptr::NonNull};
 use blit::{FrameStore, LogicalRect, PhysicalRect};
 use blit_gui::display_list::{Compare, DisplayList};
 
-use crate::{Batch, Effects, Renderer, pipeline::Snapshot, timestamp::ActivePass};
+use crate::{
+    Batch, Effects, Renderer,
+    pipeline::{CaptureRecord, EffectSource, Snapshot},
+    timestamp::ActivePass,
+};
 
 /// the maximum number of retained snapshot slots
 ///
-/// slots are app-coordinated and global to one renderer: each slot retains a full-frame
+/// slots are app-coordinated and global to one renderer: each slot retains a snapshot
 /// texture, so the count is capped rather than growing without bound
 pub const MAX_SNAPSHOTS: u32 = 8;
 
@@ -34,9 +38,9 @@ impl SnapshotSlot {
 /// a framebuffer region to retain for sampling later in the same frame
 ///
 /// the region is intersected with the framebuffer; an empty region captures nothing.
-/// the retained pixels are in the output format (linear, premultiplied) at framebuffer
-/// coordinates: sample them with `textureLoad` at the same pixel position they were
-/// captured from, and composite with the renderer's premultiplied-alpha conventions
+/// retained pixels are in the output format (linear, premultiplied) in an area-sized
+/// texture. see SnapshotRef for the texture coordinate mapping and premultiplied-alpha
+/// compositing conventions
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capture {
     area: PhysicalRect,
@@ -61,12 +65,21 @@ impl Capture {
 }
 
 /// a retained snapshot view and the region valid in it
+///
+/// snapshot slots store only the captured area. to sample framebuffer pixel p in area,
+/// use textureLoad(view, vec2<i32>(p - area.xy + texel_origin), 0); texel_origin is zero
+/// for area-sized slot textures and nonzero when the view is a shared atlas
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotRef<'a> {
     /// retained snapshot texture view
     pub view: &'a wgpu::TextureView,
-    /// region valid in the view
+    /// framebuffer region valid in the view
     pub area: PhysicalRect,
+    /// texel coordinate in view corresponding to area's top-left
+    pub texel_origin: [u32; 2],
+    /// increments whenever the slot texture is recreated; key persistent bind groups by
+    /// this value and rebuild them when it changes
+    pub generation: u64,
 }
 
 /// prepares GPU resources and encodes ordered drawing commands
@@ -151,21 +164,24 @@ impl PrepareContext<'_> {
     /// cached snapshot view whose declared pixels are copied immediately before drawing
     pub fn source(&self) -> Option<&wgpu::TextureView> {
         self.reads
-            .and_then(|_| self.renderer.effects.as_ref().map(|effect| &effect.source))
+            .and_then(|_| self.renderer.effect_source.as_ref().map(|source| &source.source))
     }
     /// retained snapshot view and the region recorded into it this frame, if a capture
     /// for the slot was already recorded earlier in display-list order
     ///
-    /// bind groups made from the view must live in Prepared state, not in persistent
-    /// renderer state: slot textures are recreated lazily at the first capture of a frame
-    /// at a new size. pixels are linear premultiplied output-format texels at framebuffer
-    /// coordinates, sampled with textureLoad. use RenderContext::executed_snapshot for
-    /// the area after a mid-frame recapture
+    /// bind groups made from the view should live in Prepared state, or if cached in
+    /// persistent renderer state must be keyed on SnapshotRef::generation and rebuilt when
+    /// the slot texture is recreated after a capture-extent change, idle release, or resize.
+    /// pixels are linear premultiplied output-format texels in an area-sized texture; see
+    /// SnapshotRef for sampling coordinates. use RenderContext::executed_snapshot for the
+    /// capture that actually executed at a consumer's position in display-list order
     pub fn recorded_snapshot(&self, slot: SnapshotSlot) -> Option<SnapshotRef<'_>> {
         let snapshot = self.renderer.snapshots.get(slot.get() as usize)?.as_ref()?;
         Some(SnapshotRef {
             view: &snapshot.view,
             area: snapshot.valid_area?,
+            texel_origin: [0, 0],
+            generation: snapshot.generation,
         })
     }
     /// bind group layout for sampling one snapshot or image texture with textureLoad
@@ -174,6 +190,17 @@ impl PrepareContext<'_> {
     /// combine multiple textures must create their own layout
     pub fn texture_layout(&self) -> &wgpu::BindGroupLayout {
         &self.renderer.texture_bind_group_layout
+    }
+    /// creates the one-texture bind group expected by texture_layout
+    pub fn texture_bind_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit gpu texture"),
+            layout: &self.renderer.texture_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        })
     }
 }
 
@@ -228,18 +255,33 @@ impl DrawContext<'_> {
                 slot: capture.slot,
             })
         });
-        if context.reads.is_some() || capture.is_some() {
-            context.renderer.effects(context.size);
+        if context.reads.is_some() {
+            context.renderer.effect_source(context.size);
         }
         if let Some(capture) = capture {
             // record the copy at this command's display-list position, before its draw
             // (and whether prepare below produces one): the slot is frame-sized and
             // allocated now so prepare can already bind its view
-            let snapshot = context.renderer.snapshot_texture(capture.slot, context.size);
-            snapshot.valid_area = Some(capture.area);
+            let area = capture.area;
+            let (texture, view, generation) = {
+                let snapshot = context
+                    .renderer
+                    .snapshot_texture(capture.slot, [area.width as u32, area.height as u32]);
+                snapshot.valid_area = Some(area);
+                (snapshot.texture.clone(), snapshot.view.clone(), snapshot.generation)
+            };
+            let capture_index = context.renderer.frame_captures.len();
+            context.renderer.frame_captures.push(CaptureRecord {
+                texture,
+                view,
+                area,
+                texel_origin: [0, 0],
+                generation,
+            });
             context.renderer.batches.push(Batch::Capture {
                 slot: capture.slot,
-                area: capture.area,
+                area,
+                capture: capture_index,
             });
             context.renderer.uses_effects = true;
         }
@@ -294,9 +336,9 @@ pub struct RenderContext<'a> {
     pub(super) view: &'a wgpu::TextureView,
     pub(super) binding: &'a wgpu::BindGroup,
     pub(super) timestamps: Option<ActivePass>,
-    pub(super) snapshots: &'a [Option<Snapshot>],
-    // most recent executed capture area per slot in this frame
-    pub(super) executed: [Option<PhysicalRect>; MAX_SNAPSHOTS as usize],
+    pub(super) captures: &'a [CaptureRecord],
+    // capture record index most recently executed per slot in this frame
+    pub(super) executed: [Option<usize>; MAX_SNAPSHOTS as usize],
 }
 
 impl RenderContext<'_> {
@@ -340,16 +382,18 @@ impl RenderContext<'_> {
         &mut self.encoder
     }
 
-    /// retained snapshot view and the area whose capture already executed earlier in
-    /// display-list order; the area is the most recently executed one, which may differ
-    /// from PrepareContext::recorded_snapshot's area after a mid-frame recapture. see
-    /// PrepareContext::recorded_snapshot for lifetime and sampling conventions
+    /// retained snapshot view and area for the capture that most recently executed for
+    /// this slot at this point in display-list order. unlike PrepareContext::recorded_snapshot
+    /// this preserves the exact texture, area, and generation of that capture even if the
+    /// slot was recaptured with a different extent later in the frame
     pub fn executed_snapshot(&self, slot: SnapshotSlot) -> Option<SnapshotRef<'_>> {
-        let area = self.executed.get(slot.get() as usize).copied().flatten()?;
-        let snapshot = self.snapshots.get(slot.get() as usize)?.as_ref()?;
+        let capture = self.executed.get(slot.get() as usize).copied().flatten()?;
+        let record = self.captures.get(capture)?;
         Some(SnapshotRef {
-            view: &snapshot.view,
-            area,
+            view: &record.view,
+            area: record.area,
+            texel_origin: record.texel_origin,
+            generation: record.generation,
         })
     }
 }
@@ -419,9 +463,50 @@ impl Drop for ErasedRenderer {
         (self.drop)(self.value);
     }
 }
+fn create_present_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    texture_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("present.wgsl"));
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("blit gpu present"),
+        bind_group_layouts: &[Some(texture_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("blit gpu present"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl Renderer {
-    /// returns the retained snapshot for a slot at the current frame size, allocating or
-    /// recreating its texture when the size changed since it was last captured into
+    /// returns the retained snapshot texture for a slot at the captured region extent,
+    /// allocating or recreating it when the extent changed since the last capture
     pub(super) fn snapshot_texture(&mut self, slot: SnapshotSlot, size: [u32; 2]) -> &mut Snapshot {
         let index = slot.get() as usize;
         if self.snapshots.len() <= index {
@@ -432,12 +517,17 @@ impl Renderer {
             height: size[1],
             depth_or_array_layers: 1,
         };
-        if self
+        let needs_texture = self
             .snapshots
             .get(index)
             .and_then(|snapshot| snapshot.as_ref())
-            .is_none_or(|snapshot| snapshot.texture.size() != extent)
-        {
+            .is_none_or(|snapshot| snapshot.texture.size() != extent);
+        if needs_texture {
+            if let Some(released) = self.snapshots.get_mut(index).and_then(Option::take) {
+                self.snapshot_bytes = self.snapshot_bytes.saturating_sub(released.bytes);
+            }
+            let bytes =
+                u64::from(size[0]) * u64::from(size[1]) * u64::from(self.format.block_copy_size(None).unwrap_or(4));
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("blit gpu retained snapshot"),
                 size: extent,
@@ -450,13 +540,54 @@ impl Renderer {
                 texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
+            self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+            self.snapshot_bytes = self.snapshot_bytes.saturating_add(bytes);
             self.snapshots[index] = Some(Snapshot {
                 texture,
                 view,
                 valid_area: None,
+                bytes,
+                last_used: self.frame,
+                generation: self.snapshot_generation,
             });
+        } else if let Some(snapshot) = self.snapshots[index].as_mut() {
+            snapshot.last_used = self.frame;
         }
         self.snapshots[index].as_mut().unwrap()
+    }
+
+    pub(super) fn effect_source(&mut self, size: [u32; 2]) -> &EffectSource {
+        let extent = wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        };
+        if self
+            .effect_source
+            .as_ref()
+            .is_none_or(|source| source.snapshot.size() != extent)
+        {
+            let snapshot = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blit gpu source"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let source = snapshot.create_view(&Default::default());
+            self.effect_source = Some(EffectSource {
+                snapshot,
+                source,
+                last_used: self.frame,
+            });
+        } else if let Some(source) = self.effect_source.as_mut() {
+            source.last_used = self.frame;
+        }
+        self.effect_source.as_ref().unwrap()
     }
 
     pub(super) fn effects(&mut self, size: [u32; 2]) -> &Effects {
@@ -470,82 +601,107 @@ impl Renderer {
             .as_ref()
             .is_none_or(|cached| cached.target.size() != extent)
         {
-            let [buffer, snapshot] = ["blit gpu effect target", "blit gpu source"].map(|label| {
-                self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                })
+            let pipeline = self.effects.as_ref().and_then(|cached| cached.pipeline.clone());
+            let target = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blit gpu effect target"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
             });
-            let view = buffer.create_view(&Default::default());
-            let source = snapshot.create_view(&Default::default());
-            let binding = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("blit gpu present"),
-                layout: &self.texture_bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                }],
-            });
-            let pipeline = self
-                .effects
-                .as_ref()
-                .map(|cached| cached.pipeline.clone())
-                .unwrap_or_else(|| {
-                    let shader = self.device.create_shader_module(wgpu::include_wgsl!("present.wgsl"));
-                    let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("blit gpu present"),
-                        bind_group_layouts: &[Some(&self.texture_bind_group_layout)],
-                        immediate_size: 0,
-                    });
-                    self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some("blit gpu present"),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &shader,
-                            entry_point: Some("vertex"),
-                            compilation_options: Default::default(),
-                            buffers: &[],
-                        },
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleStrip,
-                            ..Default::default()
-                        },
-                        depth_stencil: None,
-                        multisample: Default::default(),
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader,
-                            entry_point: Some("fragment"),
-                            compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: self.format,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        multiview_mask: None,
-                        cache: None,
-                    })
-                });
+            let view = target.create_view(&Default::default());
             self.effects = Some(Effects {
-                target: buffer,
+                target,
                 view,
-                snapshot,
-                source,
-                binding,
+                binding: None,
                 pipeline,
+                last_used: self.frame,
             });
+        } else if let Some(effects) = self.effects.as_mut() {
+            effects.last_used = self.frame;
         }
         self.effects.as_ref().unwrap()
+    }
+
+    pub(super) fn present_resources(&mut self) {
+        if self.effects.is_none() {
+            return;
+        }
+        let layout = self.texture_bind_group_layout.clone();
+        let format = self.format;
+        let device = self.device.clone();
+        if self.effects.as_ref().is_some_and(|effect| effect.pipeline.is_none()) {
+            let pipeline = create_present_pipeline(&device, format, &layout);
+            if let Some(effect) = self.effects.as_mut() {
+                effect.pipeline = Some(pipeline);
+            }
+        }
+        let effect = self.effects.as_mut().unwrap();
+        if effect.binding.is_none() {
+            effect.binding = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blit gpu present"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&effect.view),
+                }],
+            }));
+        }
+    }
+
+    pub(super) fn prune_retained(&mut self) {
+        let frame = self.frame;
+        let idle = u64::from(self.snapshot_idle_frames);
+        for index in 0..self.snapshots.len() {
+            let release = self.snapshots[index]
+                .as_ref()
+                .is_some_and(|snapshot| frame.saturating_sub(snapshot.last_used) > idle);
+            if release && let Some(released) = self.snapshots[index].take() {
+                self.snapshot_bytes = self.snapshot_bytes.saturating_sub(released.bytes);
+            }
+        }
+        if let Some(budget) = self.snapshot_memory_bytes
+            && self.snapshot_bytes > budget
+        {
+            let mut idle_slots = self
+                .snapshots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, snapshot)| {
+                    let snapshot = snapshot.as_ref()?;
+                    (snapshot.last_used != frame).then_some((snapshot.last_used, index))
+                })
+                .collect::<Vec<_>>();
+            idle_slots.sort_unstable_by_key(|&(last_used, _)| last_used);
+            for (_, index) in idle_slots {
+                if self.snapshot_bytes <= budget {
+                    break;
+                }
+                if let Some(released) = self.snapshots[index].take() {
+                    self.snapshot_bytes = self.snapshot_bytes.saturating_sub(released.bytes);
+                }
+            }
+        }
+        if self
+            .effect_source
+            .as_ref()
+            .is_some_and(|source| frame.saturating_sub(source.last_used) > idle)
+        {
+            self.effect_source = None;
+        }
+        if self
+            .effects
+            .as_ref()
+            .is_some_and(|effect| frame.saturating_sub(effect.last_used) > idle)
+        {
+            self.effects = None;
+        }
     }
 }
 
@@ -573,5 +729,62 @@ mod test {
     fn snapshot_slot_cap_is_unrepresentable() {
         assert!(SnapshotSlot::new(MAX_SNAPSHOTS).is_none());
         assert_eq!(SnapshotSlot::new(MAX_SNAPSHOTS - 1).unwrap().get(), MAX_SNAPSHOTS - 1);
+    }
+
+    #[test]
+    fn effect_resources_allocate_lazily_and_prune() {
+        let (_, mut renderer) = crate::test::noop_renderer();
+        assert!(renderer.effects.is_none());
+        assert!(renderer.effect_source.is_none());
+        assert_eq!(renderer.effect_source([8, 8]).snapshot.size().width, 8);
+        assert!(renderer.effects.is_none());
+        assert_eq!(renderer.effects([8, 8]).target.size().width, 8);
+        assert!(renderer.effects.as_ref().unwrap().binding.is_none());
+        assert!(renderer.effects.as_ref().unwrap().pipeline.is_none());
+        renderer.present_resources();
+        assert!(renderer.effects.as_ref().unwrap().binding.is_some());
+        assert!(renderer.effects.as_ref().unwrap().pipeline.is_some());
+        renderer.snapshot_idle_frames = 1;
+        renderer.frame = 3;
+        renderer.prune_retained();
+        assert!(renderer.effects.is_none());
+        assert!(renderer.effect_source.is_none());
+    }
+
+    #[test]
+    fn snapshot_slots_prune_idle_and_memory_budget() {
+        let (_, mut renderer) = crate::test::noop_renderer();
+        renderer.snapshot_idle_frames = 2;
+        renderer.frame = 10;
+        let slot0 = SnapshotSlot::new(0).unwrap();
+        let slot1 = SnapshotSlot::new(1).unwrap();
+        let first = renderer.snapshot_texture(slot0, [8, 8]);
+        first.valid_area = Some(PhysicalRect::new(0, 0, 8, 8));
+        let bytes = renderer.snapshot_bytes;
+        assert_eq!(bytes, 8 * 8 * 4);
+        let generation0 = renderer.snapshots[0].as_ref().unwrap().generation;
+        let generation1 = renderer.snapshot_texture(slot1, [8, 8]).generation;
+        assert_eq!(renderer.snapshot_bytes, bytes * 2);
+        renderer.frame = 12;
+        let _ = renderer.snapshot_texture(slot0, [8, 8]);
+        assert_eq!(renderer.snapshots[0].as_ref().unwrap().generation, generation0);
+        renderer.prune_retained();
+        assert!(renderer.snapshots[1].as_ref().is_some());
+        renderer.frame = 13;
+        renderer.prune_retained();
+        assert!(renderer.snapshots[1].is_none());
+        assert!(renderer.snapshots[0].is_some());
+        assert_eq!(renderer.snapshot_bytes, bytes);
+        let regenerated = renderer.snapshot_texture(slot1, [8, 8]).generation;
+        assert!(regenerated > generation1);
+        assert_eq!(renderer.snapshot_bytes, bytes * 2);
+        renderer.snapshot_memory_bytes = Some(bytes);
+        renderer.frame = 14;
+        let _ = renderer.snapshot_texture(slot1, [8, 8]);
+        renderer.prune_retained();
+        assert!(renderer.snapshots[0].is_none());
+        assert!(renderer.snapshots[1].is_some());
+        assert_eq!(renderer.snapshot_bytes, bytes);
+        assert_eq!(renderer.snapshots[1].as_ref().unwrap().generation, regenerated);
     }
 }

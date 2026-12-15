@@ -18,6 +18,7 @@ use blit_text_parley::parley::{
     fontique::{Blob, Collection, CollectionOptions, SourceCache},
 };
 use blit_wgpu::{Capture, DrawContext, PrepareContext, Render, RenderContext, Renderer, RendererConfig, SnapshotSlot};
+use bytemuck::{Pod, Zeroable};
 
 #[test]
 fn renders_primitives_and_rebuilds_frames() {
@@ -552,7 +553,6 @@ fn draw_fade(mode: &u32, cx: &mut DrawContext<'_>) {
 
 struct FadeRenderer {
     pipeline: wgpu::RenderPipeline,
-    texture_layout: wgpu::BindGroupLayout,
 }
 
 struct FadePrepared {
@@ -566,7 +566,6 @@ impl Render for FadeRenderer {
 
     fn new(cx: &PrepareContext<'_>) -> Self {
         let device = cx.device();
-        let texture_layout = cx.texture_layout().clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fade test shader"),
             source: wgpu::ShaderSource::Wgsl(
@@ -588,7 +587,7 @@ impl Render for FadeRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fade test pipeline"),
-            bind_group_layouts: &[Some(cx.layout()), Some(&texture_layout)],
+            bind_group_layouts: &[Some(cx.layout()), Some(cx.texture_layout())],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -619,10 +618,7 @@ impl Render for FadeRenderer {
             multiview_mask: None,
             cache: None,
         });
-        Self {
-            pipeline,
-            texture_layout,
-        }
+        Self { pipeline }
     }
 
     fn prepare(&mut self, mode: &u32, cx: &mut PrepareContext<'_>) -> Option<FadePrepared> {
@@ -635,14 +631,7 @@ impl Render for FadeRenderer {
             assert_eq!(area, PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32));
         }
         Some(FadePrepared {
-            group: cx.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fade test snapshot"),
-                layout: &self.texture_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                }],
-            }),
+            group: cx.texture_bind_group(view),
             mode: *mode,
         })
     }
@@ -746,7 +735,7 @@ fn retained_snapshot_survives_sibling_reads() {
         );
     }
     // a consumer painted before any capture in the frame draws nothing, even though the
-    // slot texture still holds the previous frame's pixels
+    // slot texture still holds its previous contents
     let target = native_target(&device, 64, 64);
     let full = LogicalRect::new(0.0, 0.0, 64.0, 64.0);
     Rectangle::new()
@@ -761,6 +750,217 @@ fn retained_snapshot_survives_sibling_reads() {
         [0, 0, 255, 255],
         "pre-capture consumer must not draw stale snapshot contents"
     );
+}
+
+struct Sample(u32);
+
+impl Paint<Sample> for Renderer {
+    fn paint(&mut self, bounds: LogicalRect, sample: &Sample) {
+        self.record(bounds).push(sample.0, draw_sample);
+    }
+}
+
+fn draw_sample(mode: &u32, cx: &mut DrawContext<'_>) {
+    cx.render::<SampleRenderer>(mode);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SampleParams {
+    origin: [i32; 2],
+    texel_origin: [u32; 2],
+}
+
+struct SampleRenderer {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+struct SamplePrepared {
+    group: wgpu::BindGroup,
+    area: PhysicalRect,
+    generation: u64,
+}
+
+impl Render for SampleRenderer {
+    type Input = u32;
+    type Prepared = SamplePrepared;
+
+    fn new(cx: &PrepareContext<'_>) -> Self {
+        let device = cx.device();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sample test layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sample test shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                [
+                    blit_wgpu::SHADER,
+                    "struct SampleParams {
+                         origin: vec2<i32>,
+                         texel_origin: vec2<u32>,
+                     }
+                     @group(1) @binding(0) var snapshot: texture_2d<f32>;
+                     @group(1) @binding(1) var<uniform> params: SampleParams;
+                     @vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                         let corners = array(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0));
+                         return vec4(corners[index], 0.0, 1.0);
+                     }
+                     @fragment fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+                         let local = vec2<i32>(position.xy) - params.origin + vec2<i32>(params.texel_origin);
+                         return textureLoad(snapshot, local, 0);
+                     }",
+                ]
+                .concat()
+                .into(),
+            ),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sample test pipeline"),
+            bind_group_layouts: &[Some(cx.layout()), Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sample test pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: cx.format(),
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipeline, layout }
+    }
+
+    fn prepare(&mut self, mode: &u32, cx: &mut PrepareContext<'_>) -> Option<SamplePrepared> {
+        if *mode == 0 {
+            return None;
+        }
+        let snapshot = cx.recorded_snapshot(SnapshotSlot::new(0).unwrap())?;
+        let buffer = cx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sample test parameters"),
+            size: size_of::<SampleParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        cx.queue().write_buffer(
+            &buffer,
+            0,
+            bytemuck::bytes_of(&SampleParams {
+                origin: [snapshot.area.x, snapshot.area.y],
+                texel_origin: snapshot.texel_origin,
+            }),
+        );
+        let group = cx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sample test snapshot"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(snapshot.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: buffer.as_entire_binding(),
+                },
+            ],
+        });
+        Some(SamplePrepared {
+            group,
+            area: snapshot.area,
+            generation: snapshot.generation,
+        })
+    }
+
+    fn render(&mut self, prepared: &[SamplePrepared], cx: &mut RenderContext<'_>) {
+        for prepared in prepared {
+            let executed = cx.executed_snapshot(SnapshotSlot::new(0).unwrap()).unwrap();
+            assert_eq!(executed.area, prepared.area);
+            assert_eq!(executed.generation, prepared.generation);
+            let pass = cx.pass();
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(1, &prepared.group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    fn capture(&self, mode: &u32, bounds: PhysicalRect) -> Option<Capture> {
+        (*mode == 0).then(|| Capture::new(bounds, SnapshotSlot::new(0).unwrap()))
+    }
+}
+
+#[test]
+fn area_sized_snapshots_preserve_recapture_history() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let target = native_target(&device, 128, 128);
+    let full = LogicalRect::new(0.0, 0.0, 128.0, 128.0);
+    let first_area = LogicalRect::new(32.0, 32.0, 64.0, 64.0);
+    let second_area = LogicalRect::new(0.0, 0.0, 32.0, 32.0);
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 255))
+        .paint(full, &mut renderer);
+    Rectangle::new()
+        .background(Color::rgb(255, 0, 0))
+        .paint(first_area, &mut renderer);
+    renderer.paint(first_area, &Sample(0));
+    Rectangle::new()
+        .background(Color::rgb(0, 255, 0))
+        .paint(first_area, &mut renderer);
+    renderer.paint(first_area, &Sample(1));
+    Rectangle::new()
+        .background(Color::rgb(255, 255, 0))
+        .paint(second_area, &mut renderer);
+    renderer.paint(second_area, &Sample(0));
+    renderer.paint(second_area, &Sample(1));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert_eq!(pixel_at(&bytes, row_bytes, 48, 48), [255, 0, 0, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 16, 16), [255, 255, 0, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 100, 100), [0, 0, 255, 255]);
 }
 
 #[test]

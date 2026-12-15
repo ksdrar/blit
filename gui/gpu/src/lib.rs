@@ -27,10 +27,10 @@ use blit_profile::{FrameId, FrameProfiler, StageId};
 use blit_util::arena::Arena;
 use bytemuck::Zeroable;
 use pipeline::{
-    Batch, Clip, DRAW_TEXT, Effects, Frame, GlyphInstance, GradientStop, INITIAL_CLIPS, INITIAL_DRAWS, INITIAL_GLYPHS,
-    INITIAL_INSTANCES, INITIAL_MESH_DATA, INITIAL_STOPS, INSET_SHADOW, Instance, MeshData, OUTSET_SHADOW, Pipeline,
-    Snapshot, StoredImage, data_bind_group, grow_buffer, image_axis, image_bind_group, image_flag, physical_radii,
-    physical_rect, premultiplied, push_draw,
+    Batch, CaptureRecord, Clip, DRAW_TEXT, EffectSource, Effects, Frame, GlyphInstance, GradientStop, INITIAL_CLIPS,
+    INITIAL_DRAWS, INITIAL_GLYPHS, INITIAL_INSTANCES, INITIAL_MESH_DATA, INITIAL_STOPS, INSET_SHADOW, Instance,
+    MeshData, OUTSET_SHADOW, Pipeline, Snapshot, StoredImage, data_bind_group, grow_buffer, image_axis,
+    image_bind_group, image_flag, physical_radii, physical_rect, premultiplied, push_draw,
 };
 use render::Replay;
 pub use render::{
@@ -40,9 +40,26 @@ pub use render::{
 /// shared frame transform and rounded clip coverage for custom shaders
 pub const SHADER: &str = include_str!("clip.wgsl");
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct RendererConfig {
     pub clear_color: Color,
+    /// byte budget for idle retained snapshot slot textures; None is unbounded
+    ///
+    /// slot textures are sized to their captured areas; slots captured in the current
+    /// frame may temporarily exceed this budget
+    pub snapshot_memory_bytes: Option<u64>,
+    /// number of frames an unused snapshot slot texture is retained before release
+    pub snapshot_idle_frames: u32,
+}
+
+impl Default for RendererConfig {
+    fn default() -> Self {
+        Self {
+            clear_color: Color::default(),
+            snapshot_memory_bytes: None,
+            snapshot_idle_frames: 60,
+        }
+    }
 }
 
 pub struct Renderer {
@@ -95,8 +112,15 @@ pub struct Renderer {
     renderers: Vec<render::ErasedRenderer>,
     calls: Vec<render::Call>,
     effects: Option<Effects>,
+    effect_source: Option<EffectSource>,
     uses_effects: bool,
     snapshots: Vec<Option<Snapshot>>,
+    frame_captures: Vec<CaptureRecord>,
+    snapshot_bytes: u64,
+    snapshot_generation: u64,
+    snapshot_memory_bytes: Option<u64>,
+    snapshot_idle_frames: u32,
+    frame: u64,
     timestamps: Option<timestamp::Timestamps>,
 }
 
@@ -476,8 +500,15 @@ impl Renderer {
             renderers: Vec::new(),
             calls: Vec::new(),
             effects: None,
+            effect_source: None,
             uses_effects: false,
             snapshots: Vec::new(),
+            frame_captures: Vec::new(),
+            snapshot_bytes: 0,
+            snapshot_generation: 0,
+            snapshot_memory_bytes: config.snapshot_memory_bytes,
+            snapshot_idle_frames: config.snapshot_idle_frames,
+            frame: 0,
             timestamps,
         }
     }
@@ -612,6 +643,7 @@ impl Renderer {
     }
 
     fn render_frame(&mut self, target: &wgpu::Texture, frame: Option<FrameId>) {
+        self.frame = self.frame.wrapping_add(1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert_eq!(
                 target.format(),
@@ -629,6 +661,7 @@ impl Renderer {
             self.clips.clear();
             self.stops.clear();
             self.batches.clear();
+            self.frame_captures.clear();
             self.clips.push(Clip::zeroed());
             self.glyphs.begin_frame();
 
@@ -764,25 +797,22 @@ impl Renderer {
             );
             upload_if_changed(&self.queue, &self.stop_buffer, 0, &self.stops, &mut self.uploaded_stops);
 
-            let effects = self.uses_effects;
-            if effects {
+            let offscreen = self.uses_effects && !target.usage().contains(wgpu::TextureUsages::COPY_SRC);
+            let copy_present = offscreen && target.usage().contains(wgpu::TextureUsages::COPY_DST);
+            if offscreen {
                 self.effects(frame_size);
+                if !copy_present {
+                    self.present_resources();
+                }
             }
-            let effect = effects.then(|| self.effects.as_ref().unwrap());
-            let direct_target = effect.is_some() && target.usage().contains(wgpu::TextureUsages::COPY_SRC);
-            let copy_present =
-                effect.is_some() && !direct_target && target.usage().contains(wgpu::TextureUsages::COPY_DST);
-            let output = (effect.is_none() || direct_target || !copy_present)
+            let effect = offscreen.then(|| self.effects.as_ref().unwrap());
+            let output = (effect.is_none() || !copy_present)
                 .then(|| target.create_view(&wgpu::TextureViewDescriptor::default()));
             let view = match effect {
-                Some(effect) if !direct_target => &effect.view,
-                _ => output.as_ref().unwrap(),
+                Some(effect) => &effect.view,
+                None => output.as_ref().unwrap(),
             };
-            let framebuffer = if direct_target {
-                target
-            } else {
-                effect.map_or(target, |effect| &effect.target)
-            };
+            let framebuffer = effect.map_or(target, |effect| &effect.target);
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("blit gpu frame"),
             });
@@ -814,79 +844,84 @@ impl Renderer {
                 view,
                 binding: &self.bind_group,
                 timestamps: active_timestamps,
-                snapshots: &self.snapshots,
+                captures: &self.frame_captures,
                 executed: [None; MAX_SNAPSHOTS as usize],
             };
+            let mut last_capture = None;
             for batches in self
                 .batches
                 .chunk_by(|left, right| matches!((left, right), (Batch::Draw { .. }, Batch::Draw { .. })))
             {
-                if let [Batch::Capture { slot, area }] = batches {
-                    context.executed[slot.get() as usize] = Some(*area);
-                    let texture = &self.snapshots[slot.get() as usize].as_ref().unwrap().texture;
-                    context.encoder().copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: framebuffer,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: area.x as u32,
-                                y: area.y as u32,
-                                z: 0,
+                if let [Batch::Capture { slot, area, capture }] = batches {
+                    let area = *area;
+                    let capture = *capture;
+                    context.executed[slot.get() as usize] = Some(capture);
+                    let repeat = last_capture == Some((*slot, area));
+                    if !repeat {
+                        let record = &self.frame_captures[capture];
+                        context.encoder().copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: framebuffer,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d {
+                                    x: area.x as u32,
+                                    y: area.y as u32,
+                                    z: 0,
+                                },
+                                aspect: wgpu::TextureAspect::All,
                             },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: area.x as u32,
-                                y: area.y as u32,
-                                z: 0,
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &record.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
                             },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: area.width as u32,
-                            height: area.height as u32,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+                            wgpu::Extent3d {
+                                width: area.width as u32,
+                                height: area.height as u32,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                    last_capture = Some((*slot, area));
                 } else if let [Batch::Custom(index)] = batches {
+                    last_capture = None;
                     let call = &self.calls[*index];
-                    if let Some(reads) = call.reads {
-                        let effect = effect.unwrap();
-                        if reads.width > 0 && reads.height > 0 {
-                            let origin = wgpu::Origin3d {
-                                x: reads.x as u32,
-                                y: reads.y as u32,
-                                z: 0,
-                            };
-                            context.encoder().copy_texture_to_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: framebuffer,
-                                    mip_level: 0,
-                                    origin,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: &effect.snapshot,
-                                    mip_level: 0,
-                                    origin,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::Extent3d {
-                                    width: reads.width as u32,
-                                    height: reads.height as u32,
-                                    depth_or_array_layers: 1,
-                                },
-                            );
-                        }
+                    if let Some(reads) = call.reads
+                        && reads.width > 0
+                        && reads.height > 0
+                    {
+                        let origin = wgpu::Origin3d {
+                            x: reads.x as u32,
+                            y: reads.y as u32,
+                            z: 0,
+                        };
+                        context.encoder().copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: framebuffer,
+                                mip_level: 0,
+                                origin,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self.effect_source.as_ref().unwrap().snapshot,
+                                mip_level: 0,
+                                origin,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: reads.width as u32,
+                                height: reads.height as u32,
+                                depth_or_array_layers: 1,
+                            },
+                        );
                     }
                     context.bounds = call.bounds;
                     context.clip = call.clip;
                     let renderer = &self.renderers[call.renderer];
                     (renderer.render)(renderer.value, call.range.clone(), &mut context);
                 } else {
+                    last_capture = None;
                     context.bounds = screen;
                     context.clip = 0;
                     let pass = context.pass();
@@ -917,9 +952,7 @@ impl Renderer {
                     }
                 }
             }
-            if let Some(effect) = effect
-                && !direct_target
-            {
+            if let Some(effect) = effect {
                 context.pass = None;
                 if copy_present {
                     context.encoder().copy_texture_to_texture(
@@ -957,8 +990,8 @@ impl Renderer {
                         timestamp_writes,
                         ..Default::default()
                     });
-                    pass.set_pipeline(&effect.pipeline);
-                    pass.set_bind_group(0, &effect.binding, &[]);
+                    pass.set_pipeline(effect.pipeline.as_ref().expect("present pipeline not prepared"));
+                    pass.set_bind_group(0, effect.binding.as_ref().expect("present binding not prepared"), &[]);
                     pass.draw(0..4, 0..1);
                 }
             }
@@ -997,6 +1030,8 @@ impl Renderer {
         for snapshot in self.snapshots.iter_mut().flatten() {
             snapshot.valid_area = None;
         }
+        self.frame_captures.clear();
+        self.prune_retained();
         self.uses_effects = false;
         self.paint_clip = 0;
         self.paint_clips.clear();
