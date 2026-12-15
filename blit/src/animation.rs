@@ -295,51 +295,139 @@ impl Default for Easing {
     }
 }
 
+/// a looping animation from [`Ui::animate_loop`]
+pub struct Loop<'a> {
+    animations: &'a CallTable<Playback>,
+    index: usize,
+    now: f64,
+}
+
+impl Loop<'_> {
+    /// current eased value
+    pub fn value(&self) -> f32 {
+        self.with(|state| state.value)
+    }
+
+    /// completed cycles since the loop started or last reset
+    pub fn cycles(&self) -> u32 {
+        self.with(|state| state.cycles)
+    }
+
+    /// whether the loop is paused
+    pub fn paused(&self) -> bool {
+        self.with(|state| state.paused)
+    }
+
+    /// pauses or resumes the loop without losing its position
+    pub fn set_paused(&mut self, paused: bool) {
+        let now = self.now;
+        self.with_mut(|state| {
+            if state.paused == paused {
+                return;
+            }
+            state.time = if paused { (now - state.time).max(0.0) } else { now - state.time };
+            state.paused = paused;
+        });
+    }
+
+    /// restarts the loop from zero without changing whether it is paused
+    pub fn reset(&mut self) {
+        let tween = self.with(|state| state.tween);
+        let value = if tween.duration == 0.0 {
+            0.0
+        } else {
+            tween.easing.sample(0.0).0
+        };
+        let now = self.now;
+        self.with_mut(|state| {
+            state.time = if state.paused { 0.0 } else { now };
+            state.cycles = 0;
+            state.value = value;
+        });
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&LoopState) -> R) -> R {
+        self.animations.with(self.index, |playback| {
+            let Playback::Loop(state) = playback else {
+                unreachable!()
+            };
+            f(state)
+        })
+    }
+
+    fn with_mut<R>(&mut self, f: impl FnOnce(&mut LoopState) -> R) -> R {
+        self.animations.with_mut(self.index, |playback| {
+            let Playback::Loop(state) = playback else {
+                unreachable!()
+            };
+            f(state)
+        })
+    }
+}
+
 //
 // internals
 //
 
-pub struct AnimationState {
-    pub call: Call,
-    pub playback: Playback,
-    pub seen: bool,
+pub enum Playback {
+    Target(Animator<f32, 1>),
+    Loop(LoopState),
 }
 
-impl AnimationState {
-    pub fn update(animations: &mut Vec<Self>, mut call: Call, initial: f32) -> &mut Self {
-        let index = loop {
-            match animations.binary_search_by_key(&call, |animation| animation.call) {
-                Ok(index) if animations[index].seen => call.repeat += 1,
-                Ok(index) => break index,
-                Err(index) => {
-                    animations.insert(
-                        index,
-                        Self {
-                            call,
-                            playback: Playback::Target(Animator::new([initial], Animation::default())),
-                            seen: false,
-                        },
-                    );
-                    break index;
-                }
-            }
+impl Playback {
+    pub fn update_loop<'a>(
+        animations: &'a CallTable<Self>,
+        call: Call,
+        mut tween: Tween,
+        now: f64,
+    ) -> Loop<'a> {
+        if !tween.duration.is_finite() || tween.duration < 0.0 {
+            tween.duration = 0.0;
+        }
+        let index = animations.resolve(call, || Self::Target(Animator::new([0.0], Animation::default())));
+        let (time, paused) = animations.with(index, |playback| match *playback {
+            Self::Loop(LoopState {
+                tween: previous,
+                time,
+                paused,
+                ..
+            }) if previous == tween => (time, paused),
+            Self::Loop(LoopState { paused, .. }) => (if paused { 0.0 } else { now }, paused),
+            _ => (now, false),
+        });
+        let (value, cycles) = if tween.duration == 0.0 {
+            (0.0, 0)
+        } else {
+            let elapsed = if paused { time } else { (now - time).max(0.0) };
+            let progress = elapsed / f64::from(tween.duration);
+            (tween.easing.sample((progress % 1.0) as f32).0, progress as u32)
         };
-        let animation = &mut animations[index];
-        animation.seen = true;
-        animation
+        animations.with_mut(index, |playback| {
+            *playback = Self::Loop(LoopState {
+                tween,
+                time,
+                paused,
+                value,
+                cycles,
+            });
+        });
+        Loop { animations, index, now }
     }
 
     pub fn is_active(&self) -> bool {
-        match &self.playback {
-            Playback::Target(animator) => animator.is_active(),
-            Playback::Loop { .. } => true,
+        match self {
+            Self::Target(animator) => animator.is_active(),
+            Self::Loop(state) => !state.paused && state.tween.duration > 0.0,
         }
     }
 }
 
-pub enum Playback {
-    Target(Animator<f32, 1>),
-    Loop { tween: Tween, time: f64, value: f32 },
+pub struct LoopState {
+    pub tween: Tween,
+    pub time: f64,
+    pub paused: bool,
+    pub value: f32,
+    pub cycles: u32,
 }
 
 pub struct MotionState<T: Scalar> {

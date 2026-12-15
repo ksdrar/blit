@@ -2,26 +2,47 @@ use crate::*;
 
 /// a timer from [`Ui::timer`] or [`Ui::interval`]
 pub struct Timer<'a> {
-    state: &'a mut TimerState,
+    timers: &'a CallTable<TimerState>,
+    index: usize,
     now: Duration,
 }
 
 impl Timer<'_> {
     /// whole periods since the timer started, at most one for [`Ui::timer`]
-    pub fn count(&self) -> u64 {
-        self.state.count
+    pub fn count(&self) -> u32 {
+        self.timers.with(self.index, |state| state.count)
     }
 
     /// true if this frame completed a period
     pub fn fired(&self) -> bool {
-        self.state.fired
+        self.timers.with(self.index, |state| state.fired)
     }
 
-    /// counts from now
+    /// whether the timer is paused
+    pub fn paused(&self) -> bool {
+        self.timers.with(self.index, |state| state.paused)
+    }
+
+    /// pauses or resumes the timer without losing its elapsed time
+    pub fn set_paused(&mut self, paused: bool) {
+        let now = self.now;
+        self.timers.with_mut(self.index, |state| {
+            if state.paused == paused {
+                return;
+            }
+            state.start = now.saturating_sub(state.start);
+            state.paused = paused;
+        });
+    }
+
+    /// counts from now without changing whether it is paused
     pub fn reset(&mut self) {
-        self.state.start = self.now;
-        self.state.count = 0;
-        self.state.fired = false;
+        let now = self.now;
+        self.timers.with_mut(self.index, |state| {
+            state.start = if state.paused { Duration::ZERO } else { now };
+            state.count = 0;
+            state.fired = false;
+        });
     }
 }
 
@@ -30,50 +51,52 @@ impl Timer<'_> {
 //
 
 pub struct TimerState {
-    pub call: Call,
-    pub seen: bool,
+    // start timestamp while running, elapsed duration while paused
     start: Duration,
     period: Duration,
     repeat: bool,
-    count: u64,
+    paused: bool,
+    count: u32,
     fired: bool,
 }
 
 impl TimerState {
-    pub fn update(timers: &mut Vec<Self>, mut call: Call, period: Duration, repeat: bool, now: Duration) -> Timer<'_> {
-        // sorted by call so lookups stay logarithmic
-        let index = loop {
-            match timers.binary_search_by_key(&call, |timer| timer.call) {
-                Ok(index) if timers[index].seen => call.repeat += 1,
-                Ok(index) => break index,
-                Err(index) => {
-                    timers.insert(index, Self::new(call, period, repeat, now));
-                    break index;
-                }
+    pub fn update<'a>(
+        timers: &'a CallTable<Self>,
+        call: Call,
+        period: Duration,
+        repeat: bool,
+        now: Duration,
+    ) -> Timer<'a> {
+        let index = timers.resolve(call, || Self::new(period, repeat, now));
+        timers.with_mut(index, |timer| {
+            // a changed period or kind starts over while keeping pause state
+            if timer.period != period || timer.repeat != repeat {
+                let paused = timer.paused;
+                *timer = Self {
+                    paused,
+                    start: if paused { Duration::ZERO } else { now },
+                    ..Self::new(period, repeat, now)
+                };
             }
-        };
-        let timer = &mut timers[index];
-        timer.seen = true;
-        // a changed period or kind starts over
-        if timer.period != period || timer.repeat != repeat {
-            *timer = Self {
-                seen: true,
-                ..Self::new(call, period, repeat, now)
-            };
-        }
-        let elapsed = now.saturating_sub(timer.start).as_nanos();
-        let count = match period.as_nanos() {
-            0 => 1,
-            period => (elapsed / period).min(u64::MAX as u128) as u64,
-        };
-        let count = if repeat { count } else { count.min(1) };
-        timer.fired = count > timer.count;
-        timer.count = count;
-        Timer { state: timer, now }
+            if timer.paused {
+                timer.fired = false;
+            } else {
+                let elapsed = now.saturating_sub(timer.start).as_nanos();
+                let count = match period.as_nanos() {
+                    0 => 1,
+                    period => (elapsed / period).min(u32::MAX as u128) as u32,
+                };
+                let count = if repeat { count } else { count.min(1) };
+                timer.fired = count > timer.count;
+                timer.count = count;
+            }
+        });
+        Timer { timers, index, now }
     }
 
     pub fn deadline(&self) -> Option<Duration> {
-        if !self.repeat && self.count != 0 {
+        if self.paused || (!self.repeat && self.count != 0) {
             return None;
         }
         let next = self.period.as_nanos().saturating_mul(u128::from(self.count) + 1);
@@ -82,16 +105,13 @@ impl TimerState {
                 .saturating_add(Duration::from_nanos(next.min(u64::MAX as u128) as u64)),
         )
     }
-}
 
-impl TimerState {
-    fn new(call: Call, period: Duration, repeat: bool, now: Duration) -> Self {
+    fn new(period: Duration, repeat: bool, now: Duration) -> Self {
         Self {
-            call,
-            seen: false,
             start: now,
             period,
             repeat,
+            paused: false,
             count: 0,
             fired: false,
         }
