@@ -112,7 +112,7 @@
 extern crate alloc;
 
 pub use self::{
-    animation::{Animation, AnimationOptions, Easing, Motion, MotionProps, Spring, Tween},
+    animation::{Animation, AnimationOptions, Easing, Loop, Motion, MotionProps, Spring, Tween},
     frame_store::{FrameSlice, FrameSliceBuilder, FrameStore, FrameStoreMut, HasFrameStore},
     geometry::{
         Constraints, Corners, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, Point,
@@ -149,6 +149,7 @@ pub mod internal;
 use alloc::vec::Vec;
 use core::{
     any::TypeId,
+    cell::UnsafeCell,
     marker::PhantomData,
     num::NonZeroU32,
     ops::{BitOr, BitOrAssign},
@@ -157,7 +158,7 @@ use core::{
 };
 
 use self::{
-    animation::{AnimationState, MotionState, Playback},
+    animation::{MotionState, Playback},
     arena::{BumpArena, BumpId},
     input::{Input, KeyInput, MouseButton, ScrollPhase, TouchPhase},
     interact::InteractionState,
@@ -167,6 +168,7 @@ use self::{
     },
     node::*,
     timer::TimerState,
+    ui::BuildState,
 };
 
 /// resources shared by every widget, layout and painter in a frame
@@ -282,11 +284,11 @@ pub struct Tree<C: Context> {
     //
     slots: Slots,
     interaction: InteractionState<C::Scalar>,
-    animations: Vec<AnimationState>,
+    animations: CallTable<Playback>,
     // the scopes made by call sites, sorted by call
     scopes: Vec<CallScope>,
     motions: Vec<MotionState<C::Scalar>>,
-    timers: Vec<TimerState>,
+    timers: CallTable<TimerState>,
     /// focus requested during this build, applied once it resolves
     focus: FocusRequest,
 
@@ -336,10 +338,10 @@ impl<C: Context> Default for Tree<C> {
 
             slots: Slots::default(),
             interaction: InteractionState::default(),
-            animations: Vec::new(),
+            animations: CallTable::default(),
             scopes: Vec::new(),
             motions: Vec::new(),
-            timers: Vec::new(),
+            timers: CallTable::default(),
             focus: FocusRequest::Keep,
 
             layout_kinds: Vec::new(),
@@ -413,22 +415,22 @@ impl<C: Context> Tree<C> {
         let size = info.size;
         self.resized = self.screen.size() != size;
         self.screen = Rect::new(C::Scalar::ZERO, C::Scalar::ZERO, size.width, size.height);
-        for animation in &mut self.animations {
-            animation.seen = false;
-        }
         for state in &mut self.motions {
             state.seen = false;
         }
-        for timer in &mut self.timers {
-            timer.seen = false;
-        }
 
         let root = self.push_node(None, Id::ROOT, Mark::Named);
-        let mut scratch = core::mem::take(&mut self.scratch);
+        let mut state = BuildState {
+            scratch: core::mem::take(&mut self.scratch),
+            animations: self.animations.begin(),
+            timers: self.timers.begin(),
+        };
         let old = self.slots.old(Id::ROOT).map_or(Slots::NONE, |node| node as u32);
-        let output = build(Ui::new(self, context, &scratch, root, old));
-        scratch.reset();
-        self.scratch = scratch;
+        let output = build(Ui::new(self, context, &state, root, old));
+        state.scratch.reset();
+        self.scratch = state.scratch;
+        self.animations = state.animations.finish();
+        self.timers = state.timers.finish();
         // a scope this build did not make dies with the next one
         let slots = &self.slots;
         self.scopes.retain(|scope| slots.is_kept(scope.id));
@@ -482,9 +484,9 @@ impl<C: Context> Tree<C> {
         paint::resolve_clips(self);
         // interactions bind against this build
         interact::resolve(self);
-        self.animations.retain(|animation| animation.seen);
+        self.animations.retain_seen();
         self.motions.retain(|state| state.seen);
-        self.timers.retain(|timer| timer.seen);
+        self.timers.retain_seen();
         scratch.reset();
         self.scratch = scratch;
         self.bump = bump;
@@ -509,13 +511,13 @@ impl<C: Context> Tree<C> {
     pub fn has_pending_redraw(&self) -> bool {
         self.frame_requested
             || self.settle
-            || self.animations.iter().any(AnimationState::is_active)
+            || self.animations.values().any(Playback::is_active)
             || self.motions.iter().any(MotionState::is_active)
     }
 
     pub fn next_timer_deadline(&self) -> Option<Duration> {
         self.timers
-            .iter()
+            .values()
             .filter_map(TimerState::deadline)
             .chain(self.interaction.deadline)
             .min()
@@ -591,7 +593,7 @@ impl<C: Context> Tree<C> {
                 self.aux.push(Aux {
                     visual_parent: stored.parent,
                     clip: None,
-                    limits: Constraints::loose(Size::uniform(C::Scalar::UNBOUNDED)),
+                    limits: Constraints::new(),
                     padding: Sides::all(C::Scalar::ZERO),
                     hit: Sides::all(C::Scalar::ZERO),
                     motion: NodeMotionId::NONE,

@@ -22,6 +22,7 @@ blit::builder! {
         keymap: fn(KeyboardEvent<'_>, bool) -> Option<Edit> = default_keymap,
         #[into]
         placeholder: StrSource<'a> = StrSource::default(),
+        #[into]
         padding: Sides<i32> = Sides::all(0),
         color: Color = Color::Reset,
         placeholder_color: Color = Color::DARK_GRAY,
@@ -34,11 +35,7 @@ blit::builder! {
 impl TextInput<'_> {
     pub fn build<C>(self, mut ui: Ui<'_, C>) -> TextInputResponse
     where
-        C: blit_widget::Context<Scalar = i32>
-            + blit_widget::Clipboard
-            + blit::HasFrameStore
-            + Paint<FrameText>
-            + AsMut<TuiContext>,
+        C: blit_widget::Context<Scalar = i32> + blit_widget::Clipboard + Paint<FrameText> + AsMut<TuiContext>,
     {
         let Self {
             state,
@@ -85,9 +82,8 @@ impl TextInput<'_> {
         };
         let (cursor, anchor, upstream, offset) = (state.cursor, state.anchor, state.upstream, state.offset);
         let pad = padding.size();
-        ui.measure(move |cx, constraints| {
-            let max_width =
-                (multiline && constraints.max.width != i32::MAX).then_some((constraints.max.width - pad.width).max(0));
+        ui.measure(move |cx, max| {
+            let max_width = max.width.filter(|_| multiline).map(|w| (w - pad.width).max(0));
             let mut fit = cx.as_mut().renderer.measure(display, max_width, options);
             fit.min.width = 0;
             if multiline {

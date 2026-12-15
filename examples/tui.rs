@@ -1,7 +1,7 @@
 use std::io;
 
 use blit::{
-    Axis, Constraints, Easing, KeyboardEvent, Scalar, Sides, Size, Tween,
+    Axis, Constraints, Easing, Fit, KeyboardEvent, Scalar, Sides, Size, Tween,
     input::{Input, Key},
 };
 use blit_demo::{CanvasConfig, CanvasLayout, ITEMS, ItemSizing, ScrollDemo, Transition, board, select};
@@ -732,7 +732,7 @@ impl TextPage {
                     input_preview.insert(panel(colors::TRACK, " input "));
                     TextInput::new(input_state)
                         .placeholder("type here")
-                        .padding(Sides::all(1))
+                        .padding(1)
                         .color(colors::TEXT)
                         .placeholder_color(colors::TEXT_DIM)
                         .selection_background(colors::SELECTED)
@@ -745,7 +745,7 @@ impl TextPage {
                     TextInput::new(area_state)
                         .multiline(true)
                         .placeholder("type a few lines")
-                        .padding(Sides::all(1))
+                        .padding(1)
                         .color(colors::TEXT)
                         .placeholder_color(colors::TEXT_DIM)
                         .selection_background(colors::SELECTED)
@@ -812,8 +812,8 @@ impl Default for WidgetsPage {
 }
 
 impl WidgetsPage {
-    fn build(&mut self, mut ui: Ui<'_>) {
-        let phase = ui.animate_loop(Tween::new(3.0, Easing::LINEAR));
+    fn build(&mut self, ui: Ui<'_>) {
+        let phase = ui.animate_loop(Tween::new(3.0, Easing::LINEAR)).value();
         let ratio = (phase * std::f32::consts::TAU).sin() * 0.25 + 0.5;
         for (x, value) in self.sparkline.iter_mut().enumerate() {
             *value = (((x as f32 * 0.24 + phase * std::f32::consts::TAU).sin() + 1.0) * 50.0) as u64;
@@ -929,13 +929,7 @@ impl ScrollPage {
                 frame.insert(panel(colors::SURFACE, " list "));
                 let horizontal = self.demo.axis == Axis::Horizontal;
                 let axis = self.demo.axis;
-                let mut limits = Constraints {
-                    min: Size::ZERO,
-                    max: Size::uniform(i32::UNBOUNDED),
-                };
-                let extent = if horizontal { 12 } else { 3 };
-                axis.set_extent(&mut limits.min, extent);
-                axis.set_extent(&mut limits.max, extent);
+                let limits = Constraints::new().axis(axis, if horizontal { 12 } else { 3 });
                 let (layout, padding) = if horizontal {
                     (flex::column().align(Align::Center).justify(Justify::Center), 0)
                 } else {
@@ -1052,7 +1046,7 @@ fn canvas_view(mut ui: Ui<'_>, config: CanvasConfig) {
     match config.layout {
         CanvasLayout::Flex => {
             let mut canvas = ui.layout(
-                flex::layout(config.axis)
+                flex::new(config.axis)
                     .gap(gap(config.axis))
                     .align(config.align)
                     .justify(config.justify),
@@ -1166,12 +1160,9 @@ fn split_divider(ui: Ui<'_>, divider: SplitDivider) {
         .insert(Text::new("⠿").color(if active { colors::ACCENT } else { colors::TEXT_DIM }));
 }
 
-// its minimum size is the scrollbar thickness
+// its intrinsic size is the scrollbar thickness
 fn scroll_track(mut ui: Ui<'_>) {
-    ui.constrain(Constraints {
-        min: Size::uniform(1),
-        max: Size::uniform(i32::UNBOUNDED),
-    });
+    ui.fit(Fit::exact(Size::uniform(1)));
     ui.insert(Block::new().background(colors::TRACK));
 }
 

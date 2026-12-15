@@ -209,12 +209,20 @@ impl<A: LayerApp> KeyboardHandler for Inner<A> {
             return;
         };
         if let Some(core) = self.windows[slot].as_mut().and_then(|window| window.core.as_mut()) {
-            core.set_modifiers(Modifiers::new(
-                modifiers.shift,
-                modifiers.ctrl,
-                modifiers.alt,
-                modifiers.logo,
-            ));
+            let mut state = Modifiers::NONE;
+            if modifiers.shift {
+                state |= Modifiers::SHIFT;
+            }
+            if modifiers.ctrl {
+                state |= Modifiers::CONTROL;
+            }
+            if modifiers.alt {
+                state |= Modifiers::ALT;
+            }
+            if modifiers.logo {
+                state |= Modifiers::SUPER;
+            }
+            core.set_modifiers(state);
         }
     }
 }

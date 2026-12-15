@@ -48,16 +48,16 @@ impl<T: Scalar> Item<T> {
     }
 }
 
-pub fn layout<T: Scalar>(axis: Axis) -> Layout<T> {
+pub fn new<T: Scalar>(axis: Axis) -> Layout<T> {
     Layout::new(axis)
 }
 
 pub fn row<T: Scalar>() -> Layout<T> {
-    layout(Axis::Horizontal)
+    new(Axis::Horizontal)
 }
 
 pub fn column<T: Scalar>() -> Layout<T> {
-    layout(Axis::Vertical)
+    new(Axis::Vertical)
 }
 
 pub fn item<T: Scalar>() -> Item<T> {
@@ -336,7 +336,8 @@ impl<T: Scalar> Layout<T> {
         item: &Item<T>,
         axis: Axis,
     ) -> Sizing<T> {
-        cx.fixed_extent(child, axis).map_or(item.sizing(axis), Sizing::Fixed)
+        let sizing = item.sizing(axis);
+        cx.limits(child, axis).map_or(sizing, |limits| sizing.constrain(limits))
     }
 }
 

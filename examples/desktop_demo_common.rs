@@ -1,10 +1,10 @@
-use blit::{Axis, Constraints, Easing, LogicalRect, Sides, Size, StrSource, Tween};
+use blit::{Axis, Constraints, Easing, Fit, LogicalRect, Sides, Size, StrSource, Tween};
 use blit_demo::{CanvasConfig, CanvasLayout, ITEMS, ItemSizing, ScrollDemo, Transition, board, select};
-use blit_desktop::Application;
 #[cfg(not(feature = "wgpu"))]
 use blit_desktop::cpu;
 #[cfg(feature = "wgpu")]
 use blit_desktop::wgpu;
+use blit_desktop::Application;
 use blit_gui::{
     color::Color,
     mesh::{Mesh, MeshVertex},
@@ -103,7 +103,9 @@ impl Application for App {
     fn input(&mut self, _: Self::Input) {}
 
     fn build(&mut self, ui: Ui<'_>) {
-        let mut root = ui.layout(flex::column().gap(sz::SM).align(Align::Stretch)).pad(sz::XL);
+        let mut root = ui
+            .layout(flex::column().gap(sz::SM).align(Align::Stretch))
+            .pad(sz::XL);
         root.insert(Rectangle::new().background(colors::BACKGROUND));
         {
             let mut masthead = root.child().layout(flex::row().gap(3.0).align(Align::Start));
@@ -152,8 +154,8 @@ impl Application for App {
                     popup.insert(
                         Rectangle::new()
                             .background(colors::SURFACE)
-                            .border(Border::solid(sz::BORDER, colors::ACCENT))
-                            .radius(BorderRadius::all(sz::XS)),
+                            .border(Border::new(sz::BORDER, colors::ACCENT))
+                            .radius(sz::XS),
                     );
                     if button(popup.child().ui(), "Show performance", self.show_performance) {
                         self.show_performance = !self.show_performance;
@@ -175,7 +177,7 @@ impl Application for App {
         }
         root.context_mut().profiler.set_enabled(self.show_performance);
         if self.show_performance {
-            let border = Border::solid(1.0, colors::BORDER);
+            let border = Border::new(1.0, colors::BORDER);
             let radius = BorderRadius::all(2.0);
             let text_style = TextStyle::new().size(14.0);
             Popover::new(&mut self.performance)
@@ -212,7 +214,7 @@ impl Application for App {
                     badge.child().item(flex::item().width(8.0).height(8.0)).insert(
                         Rectangle::new()
                             .background(colors::ACCENT)
-                            .radius(BorderRadius::all(4.0)),
+                            .radius(4.0),
                     );
                     let scratch = badge.scratch();
                     let fps = fps.map(|fps| scratch.fmt(format_args!("{fps:03.0}")));
@@ -336,8 +338,8 @@ impl DragPage {
                 let Some(card) = card else {
                     ui.insert(
                         Rectangle::new()
-                            .border(Border::solid(sz::BORDER, colors::CANVAS_BORDER))
-                            .radius(BorderRadius::all(sz::XS)),
+                            .border(Border::new(sz::BORDER, colors::CANVAS_BORDER))
+                            .radius(sz::XS),
                     );
                     return;
                 };
@@ -345,11 +347,11 @@ impl DragPage {
                 ui.insert(
                     Rectangle::new()
                         .background(colors::ITEMS[card as usize % colors::ITEMS.len()])
-                        .border(Border::solid(
+                        .border(Border::new(
                             sz::BORDER,
                             if dragging { Color::WHITE } else { colors::BORDER },
                         ))
-                        .radius(BorderRadius::all(sz::XS)),
+                        .radius(sz::XS),
                 );
                 ui.child().insert(
                     Text::new(format_args!("card {card}")).style(TextStyle::new().size(sz::MD).color(Color::WHITE)),
@@ -502,7 +504,9 @@ impl TextPage {
                     vertical_align: *vertical,
                     max_lines: *max_lines,
                 };
-                let mut preview = ui.layout(flex::column().gap(sz::SM).align(Align::Stretch)).pad(sz::LG);
+                let mut preview = ui
+                    .layout(flex::column().gap(sz::SM).align(Align::Stretch))
+                    .pad(sz::LG);
                 preview.insert(panel(colors::SURFACE));
                 preview
                     .child()
@@ -518,17 +522,17 @@ impl TextPage {
                     let focused = field.interact(interact::focus());
                     let hovered = field.interact(interact::press()).hovered;
                     let border = if focused {
-                        Border::solid(sz::BORDER, colors::ACCENT_DARK)
+                        Border::new(sz::BORDER, colors::ACCENT_DARK)
                     } else if hovered {
-                        Border::solid(sz::BORDER, colors::CANVAS_BORDER)
+                        Border::new(sz::BORDER, colors::CANVAS_BORDER)
                     } else {
-                        Border::solid(sz::BORDER, colors::BORDER)
+                        Border::new(sz::BORDER, colors::BORDER)
                     };
                     field.insert(
                         Rectangle::new()
                             .background(LinearGradient::new(&colors::INPUT).angle(90.0))
                             .border(border)
-                            .radius(BorderRadius::all(6.0)),
+                            .radius(6.0),
                     );
                     TextInput::new(state)
                         .multiline(multiline)
@@ -544,16 +548,12 @@ impl TextPage {
                         .cursor_background(colors::ACCENT)
                         .build(field);
                 }
-                let mut viewport = preview
-                    .child()
-                    .item(flex::item().grow())
-                    .layout(flex::column())
-                    .pad(sz::SM);
+                let mut viewport = preview.child().item(flex::item().grow()).layout(flex::column()).pad(sz::SM);
                 viewport.clip();
                 viewport.insert(
                     Rectangle::new()
                         .background(colors::TRACK)
-                        .radius(BorderRadius::all(sz::XS)),
+                        .radius(sz::XS),
                 );
                 Resize::new(resize)
                     .grip_size(Size::uniform(sz::MD))
@@ -564,8 +564,8 @@ impl TextPage {
                         paragraph.insert(
                             Rectangle::new()
                                 .background(colors::CANVAS)
-                                .border(Border::solid(sz::BORDER, colors::CANVAS_BORDER))
-                                .radius(BorderRadius::all(sz::XS)),
+                                .border(Border::new(sz::BORDER, colors::CANVAS_BORDER))
+                                .radius(sz::XS),
                         );
                         paragraph.child().insert(
                             RichText::new(text, spans)
@@ -711,16 +711,12 @@ impl LayoutPage {
                 preview
                     .child()
                     .insert(Text::new("LIVE VIEW").style(TextStyle::new().size(sz::MD).color(colors::ACCENT)));
-                let mut viewport = preview
-                    .child()
-                    .item(flex::item().grow())
-                    .layout(flex::column())
-                    .pad(sz::SM);
+                let mut viewport = preview.child().item(flex::item().grow()).layout(flex::column()).pad(sz::SM);
                 viewport.clip();
                 viewport.insert(
                     Rectangle::new()
                         .background(colors::TRACK)
-                        .radius(BorderRadius::all(sz::XS)),
+                        .radius(sz::XS),
                 );
                 Resize::new(resize)
                     .grip_size(Size::uniform(sz::MD))
@@ -839,10 +835,7 @@ impl ScrollPage {
                     let accent = colors::ITEMS[index % colors::ITEMS.len()];
                     if horizontal {
                         let mut cell = ui.layout(flex::column()).pad(Sides::xy(sz::XXS, sz::SM));
-                        cell.constrain(Constraints {
-                            min: Size::new(sz::SCROLL_ITEM_WIDTH, 0.0),
-                            max: Size::new(sz::SCROLL_ITEM_WIDTH, f32::INFINITY),
-                        });
+                        cell.constrain(Constraints::new().width(sz::SCROLL_ITEM_WIDTH));
                         let mut card = cell
                             .child()
                             .item(flex::item().grow())
@@ -851,7 +844,7 @@ impl ScrollPage {
                         card.insert(panel(colors::SURFACE));
                         card.child()
                             .item(flex::item().width(sz::XL).height(sz::XXS))
-                            .insert(Rectangle::new().background(accent).radius(BorderRadius::all(2.0)));
+                            .insert(Rectangle::new().background(accent).radius(2.0));
                         card.child().insert(
                             Text::new(format_args!("{index}")).style(TextStyle::new().size(sz::LG).color(colors::TEXT)),
                         );
@@ -872,7 +865,7 @@ impl ScrollPage {
                         row.insert(Rectangle::new().background(background));
                         row.child()
                             .item(flex::item().width(sz::XXS).height(sz::MD))
-                            .insert(Rectangle::new().background(accent).radius(BorderRadius::all(1.0)));
+                            .insert(Rectangle::new().background(accent).radius(1.0));
                         row.child().item(flex::item().width(sz::XXXXL)).insert(
                             Text::new(format_args!("{index}"))
                                 .style(TextStyle::new().size(sz::SM).color(colors::TEXT_DIM)),
@@ -904,7 +897,7 @@ fn split_divider(ui: Ui<'_>, divider: SplitDivider) {
         .insert(
             Rectangle::new()
                 .background(if active { colors::ACCENT } else { colors::BORDER })
-                .radius(BorderRadius::all(sz::BORDER)),
+                .radius(sz::BORDER),
         );
 }
 
@@ -928,7 +921,7 @@ fn draw_grip(ui: Ui<'_>, grip: ResizeGrip) {
         .insert(
             Rectangle::new()
                 .background(color)
-                .radius(BorderRadius::all(marker.width.min(marker.height) / 2.0)),
+                .radius(marker.width.min(marker.height) / 2.0),
         );
 }
 
@@ -947,9 +940,9 @@ fn draw_button<'a>(ui: Ui<'_>, label: impl Into<StrSource<'a>>, selected: bool, 
         &colors::BUTTON
     };
     let border = if selected {
-        Border::solid(sz::BORDER, colors::ACCENT)
+        Border::new(sz::BORDER, colors::ACCENT)
     } else {
-        Border::gradient(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0))
+        Border::new(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0))
     };
     let mut button = ui
         .layout(flex::row().align(Align::Center).justify(Justify::Center))
@@ -958,7 +951,7 @@ fn draw_button<'a>(ui: Ui<'_>, label: impl Into<StrSource<'a>>, selected: bool, 
         Rectangle::new()
             .background(LinearGradient::new(stops).angle(if press.active { 270.0 } else { 90.0 }))
             .border(border)
-            .radius(BorderRadius::all(4.0)),
+            .radius(4.0),
     );
     button
         .child()
@@ -988,8 +981,8 @@ fn choices<T: Copy + PartialEq>(ui: Ui<'_>, label: &str, selected: &mut T, optio
 fn canvas_view(mut ui: Ui<'_>, config: CanvasConfig, unit: Size<f32>) {
     let background = Rectangle::new()
         .background(colors::CANVAS)
-        .border(Border::solid(sz::BORDER_STRONG, colors::CANVAS_BORDER))
-        .radius(BorderRadius::all(sz::XS));
+        .border(Border::new(sz::BORDER_STRONG, colors::CANVAS_BORDER))
+        .radius(sz::XS);
     // items keep one key across layouts so they animate between them
     let items = ui.scope();
     let padding = config.padding(unit);
@@ -997,14 +990,13 @@ fn canvas_view(mut ui: Ui<'_>, config: CanvasConfig, unit: Size<f32>) {
     ui.insert(background);
     match config.layout {
         CanvasLayout::Flex => {
-            let mut canvas = ui
-                .layout(
-                    flex::layout(config.axis)
-                        .gap(config.gap(config.axis, unit))
-                        .align(config.align)
-                        .justify(config.justify),
-                )
-                .pad(padding);
+            let mut canvas = ui.layout(
+                flex::new(config.axis)
+                    .gap(config.gap(config.axis, unit))
+                    .align(config.align)
+                    .justify(config.justify),
+            )
+            .pad(padding);
             for (index, spec) in ITEMS.into_iter().enumerate() {
                 let (width, height) = config.item_sizing(index, unit);
                 canvas_item(
@@ -1024,15 +1016,14 @@ fn canvas_view(mut ui: Ui<'_>, config: CanvasConfig, unit: Size<f32>) {
                 Axis::Horizontal => Axis::Vertical,
                 Axis::Vertical => Axis::Horizontal,
             };
-            let mut canvas = ui
-                .layout(
-                    wrap::new(config.axis)
-                        .item_gap(config.gap(config.axis, unit))
-                        .run_gap(config.gap(cross, unit))
-                        .align(config.align)
-                        .justify(config.justify),
-                )
-                .pad(padding);
+            let mut canvas = ui.layout(
+                wrap::new(config.axis)
+                    .item_gap(config.gap(config.axis, unit))
+                    .run_gap(config.gap(cross, unit))
+                    .align(config.align)
+                    .justify(config.justify),
+            )
+            .pad(padding);
             for (index, spec) in ITEMS.into_iter().enumerate() {
                 let (width, height) = config.item_sizing(index, unit);
                 canvas_item(
@@ -1100,7 +1091,7 @@ fn canvas_item(ui: Ui<'_>, index: usize, spec: blit_demo::ItemSpec, config: Canv
     item.insert(
         Rectangle::new()
             .background(LinearGradient::new(&stops).angle(45.0))
-            .radius(BorderRadius::all(sz::XXS)),
+            .radius(sz::XXS),
     );
     item.child()
         .insert(Text::new(spec.label).style(TextStyle::new().size(sz::MD * config.zoom).color(Color::WHITE)));
@@ -1122,8 +1113,8 @@ fn canvas_item(ui: Ui<'_>, index: usize, spec: blit_demo::ItemSpec, config: Canv
         badge.insert(
             Rectangle::new()
                 .background(colors::BACKGROUND)
-                .border(Border::solid(sz::BORDER, Color::WHITE))
-                .radius(BorderRadius::all(sz::XXS)),
+                .border(Border::new(sz::BORDER, Color::WHITE))
+                .radius(sz::XXS),
         );
         badge.child().insert(
             Text::new("ABS").style(
@@ -1143,12 +1134,9 @@ fn scroll_area(state: &mut ScrollState) -> Scroll<'_, f32> {
         .floating(true)
 }
 
-// its minimum size is the scrollbar thickness
+// its intrinsic size is the scrollbar thickness
 fn scroll_track(mut ui: Ui<'_>) {
-    ui.constrain(Constraints {
-        min: Size::uniform(10.0),
-        max: Size::uniform(f32::INFINITY),
-    });
+    ui.fit(Fit::exact(Size::uniform(10.0)));
 }
 
 fn scroll_thumb(ui: Ui<'_>, active: bool) {
@@ -1156,18 +1144,18 @@ fn scroll_thumb(ui: Ui<'_>, active: bool) {
     thumb.child().insert(
         Rectangle::new()
             .background(if active { colors::TEXT_DIM } else { colors::BORDER })
-            .radius(BorderRadius::all(3.0)),
+            .radius(3.0),
     );
 }
 
 fn panel(background: Color) -> Rectangle<'static> {
     Rectangle::new()
         .background(background)
-        .border(Border::gradient(
+        .border(Border::new(
             sz::BORDER,
             LinearGradient::new(&colors::RIM).angle(90.0),
         ))
-        .radius(BorderRadius::all(2.0))
+        .radius(2.0)
 }
 
 mod sz {

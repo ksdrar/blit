@@ -1,4 +1,5 @@
 pub mod absolute;
+pub mod center;
 pub mod flex;
 pub mod grid;
 pub mod rect;
@@ -17,22 +18,17 @@ pub enum Sizing<T> {
 
 impl<T: Scalar> Sizing<T> {
     pub const fn fit() -> Self {
-        Self::fit_range(T::ZERO, T::UNBOUNDED)
+        Self::Fit {
+            min: T::ZERO,
+            max: T::UNBOUNDED,
+        }
     }
-    pub const fn fit_range(min: T, max: T) -> Self {
-        Self::Fit { min, max }
-    }
+
     pub const fn grow() -> Self {
-        Self::grow_range(T::ZERO, T::UNBOUNDED)
-    }
-    pub const fn grow_range(min: T, max: T) -> Self {
-        Self::Grow { min, max }
-    }
-    pub const fn fixed(size: T) -> Self {
-        Self::Fixed(size)
-    }
-    pub const fn percent(fraction: f32) -> Self {
-        Self::Percent(fraction)
+        Self::Grow {
+            min: T::ZERO,
+            max: T::UNBOUNDED,
+        }
     }
 
     #[inline]
@@ -44,6 +40,25 @@ impl<T: Scalar> Sizing<T> {
             }
             Self::Fixed(fixed) => fixed.max(T::ZERO),
             Self::Percent(_) => size.max(T::ZERO),
+        }
+    }
+
+    fn constrain(self, (lo, hi): (T, T)) -> Self {
+        if lo == hi {
+            return Self::Fixed(lo);
+        }
+        match self {
+            Self::Fixed(v) => Self::Fixed(v.clamp(lo, hi)),
+            Self::Fit { min, max } | Self::Grow { min, max } => {
+                let min = min.max(T::ZERO);
+                let max = max.max(min).clamp(lo, hi);
+                let min = min.clamp(lo, hi);
+                match self {
+                    Self::Fit { .. } => Self::Fit { min, max },
+                    _ => Self::Grow { min, max },
+                }
+            }
+            Self::Percent(p) => Self::Percent(p),
         }
     }
 }

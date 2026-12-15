@@ -3,7 +3,7 @@ use core::{
     ops::{Add, AddAssign, Mul, Neg, Sub},
 };
 
-use crate::math;
+use crate::{Axis, math};
 
 /// coordinate arithmetic and snapping used by [`Context::Scalar`](crate::Context::Scalar)
 ///
@@ -334,19 +334,18 @@ impl Scale2 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Sides<T> {
-    pub top: T,
-    pub right: T,
-    pub bottom: T,
-    pub left: T,
+crate::builder! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Sides<T: Default> {
+        new(),
+        top: T = T::default(),
+        right: T = T::default(),
+        bottom: T = T::default(),
+        left: T = T::default(),
+    }
 }
 
 impl<T: Copy + Default> Sides<T> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn x(value: T) -> Self {
         Self::xy(value, T::default())
     }
@@ -367,35 +366,6 @@ impl<T: Copy> Sides<T> {
             right: x,
             bottom: y,
             left: x,
-        }
-    }
-
-    pub const fn top(mut self, value: T) -> Self {
-        self.top = value;
-        self
-    }
-
-    pub const fn right(mut self, value: T) -> Self {
-        self.right = value;
-        self
-    }
-
-    pub const fn bottom(mut self, value: T) -> Self {
-        self.bottom = value;
-        self
-    }
-
-    pub const fn left(mut self, value: T) -> Self {
-        self.left = value;
-        self
-    }
-
-    pub fn map<U>(self, mut map: impl FnMut(T) -> U) -> Sides<U> {
-        Sides {
-            top: map(self.top),
-            right: map(self.right),
-            bottom: map(self.bottom),
-            left: map(self.left),
         }
     }
 }
@@ -429,7 +399,7 @@ impl<T: Add<Output = T>> Sides<T> {
 
 crate::builder! {
     /// radii of a rounded rectangle
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct Corners<T: Scalar> {
         new(),
         top_left: T = T::ZERO,
@@ -456,10 +426,13 @@ impl<T: Scalar> From<T> for Corners<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Constraints<T> {
-    pub min: Size<T>,
-    pub max: Size<T>,
+crate::builder! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Constraints<T: Scalar> {
+        new(),
+        min: Size<T> = Size::ZERO,
+        max: Size<T> = Size::uniform(T::UNBOUNDED),
+    }
 }
 
 impl<T: Scalar> Constraints<T> {
@@ -471,6 +444,25 @@ impl<T: Scalar> Constraints<T> {
         Self { min: size, max: size }
     }
 
+    pub const fn width(mut self, width: T) -> Self {
+        self.min.width = width;
+        self.max.width = width;
+        self
+    }
+
+    pub const fn height(mut self, height: T) -> Self {
+        self.min.height = height;
+        self.max.height = height;
+        self
+    }
+
+    pub const fn axis(self, axis: Axis, extent: T) -> Self {
+        match axis {
+            Axis::Horizontal => self.width(extent),
+            Axis::Vertical => self.height(extent),
+        }
+    }
+
     #[inline]
     pub fn constrain(self, size: Size<T>) -> Size<T> {
         Size {
@@ -478,23 +470,16 @@ impl<T: Scalar> Constraints<T> {
             height: size.height.clamp(self.min.height, self.max.height),
         }
     }
+}
 
-    #[inline]
-    pub fn shrink(self, amount: Size<T>) -> Self {
-        Self {
-            min: (self.min - amount).max(Size::ZERO),
-            max: Size::new(
-                if self.max.width == T::UNBOUNDED {
-                    T::UNBOUNDED
-                } else {
-                    (self.max.width - amount.width).max(T::ZERO)
-                },
-                if self.max.height == T::UNBOUNDED {
-                    T::UNBOUNDED
-                } else {
-                    (self.max.height - amount.height).max(T::ZERO)
-                },
-            ),
-        }
-    }
+pub fn validate_constraints<T: Scalar>(bounds: Constraints<T>) {
+    assert!(
+        bounds.min.width >= T::ZERO
+            && bounds.min.height >= T::ZERO
+            && bounds.min.width.is_finite()
+            && bounds.min.height.is_finite()
+            && bounds.max.width >= bounds.min.width
+            && bounds.max.height >= bounds.min.height,
+        "invalid constraints"
+    );
 }

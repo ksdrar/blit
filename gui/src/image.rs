@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, rc::Rc};
 use core::hash::{Hash, Hasher};
 
-use blit::{Content, LogicalRect, Paint, PhysicalRect, Rect, Scale2, Size, Ui};
+use blit::{Content, LogicalRect, Paint, PhysicalRect, Rect, Scale2, Sides, Size, Ui};
 
 use crate::color::Color;
 
@@ -17,8 +17,10 @@ blit::builder! {
         fit: ImageFit = ImageFit::Fill,
         sampling: ImageSampling = ImageSampling::Nearest,
         opacity: f32 = 1.0,
+        #[into]
         colorize: Option<Color> = None,
-        nine_slice: Option<NineSlice> = None,
+        #[into]
+        nine_slice: Option<Sides<u16>> = None,
         horizontal_tiling: ImageTiling = ImageTiling::None,
         vertical_tiling: ImageTiling = ImageTiling::None,
     }
@@ -35,17 +37,18 @@ where
             && self.nine_slice.is_none()
             && self.horizontal_tiling == ImageTiling::None
             && self.vertical_tiling == ImageTiling::None;
-        ui.measure(move |_, constraints| {
-            let natural = Size::new(pixels.width as f32, pixels.height as f32);
-            let mut size = intrinsic.unwrap_or(natural);
-            if contain {
-                size.width = size.width.min(constraints.max.width);
-                size.height = size.height.min(constraints.max.height);
-                let scale = (size.width / natural.width).min(size.height / natural.height).max(0.0);
-                size = Size::new(natural.width * scale, natural.height * scale);
-            }
-            constraints.constrain(size)
-        });
+        let natural = Size::new(pixels.width as f32, pixels.height as f32);
+        let size = intrinsic.unwrap_or(natural);
+        if contain {
+            ui.measure(move |_, max| {
+                let width = max.width.map_or(size.width, |limit| size.width.min(limit));
+                let height = max.height.map_or(size.height, |limit| size.height.min(limit));
+                let scale = (width / natural.width).min(height / natural.height).max(0.0);
+                blit::Fit::loose(Size::new(natural.width * scale, natural.height * scale))
+            });
+        } else {
+            ui.fit(blit::Fit::loose(size));
+        }
         ui.paint(move |cx, area| cx.context_mut().paint(area, &self));
     }
 }
@@ -333,25 +336,6 @@ impl ImageFormat {
             Self::Rgb8 => 3,
             Self::Rgba8 | Self::Rgba8Premultiplied => 4,
             Self::Luma8 | Self::Alpha8(_) => 1,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NineSlice {
-    pub top: u16,
-    pub right: u16,
-    pub bottom: u16,
-    pub left: u16,
-}
-
-impl NineSlice {
-    pub const fn uniform(value: u16) -> Self {
-        Self {
-            top: value,
-            right: value,
-            bottom: value,
-            left: value,
         }
     }
 }

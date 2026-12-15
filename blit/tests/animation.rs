@@ -24,13 +24,7 @@ fn motions() {
                 child.motion(Motion::new(Tween::new(1.0, Easing::LINEAR)).height().y());
                 let node = child.id();
                 child.layout(()).child().insert(Fill('X', Size::new(1.0, extent)));
-                let measured = column.layout_child(
-                    node,
-                    Constraints {
-                        min: Size::new(1.0, 0.0),
-                        max: Size::new(1.0, f32::INFINITY),
-                    },
-                );
+                let measured = column.layout_child(node, Constraints::new().width(1.0));
                 assert_eq!(measured, area.size());
                 column.child().insert(Fill('Y', Size::uniform(1.0)));
             };
@@ -56,7 +50,7 @@ fn animation_and_timers() {
             &mut context,
             Duration::from_millis(millis),
             [],
-            |mut ui: Ui<'_>| {
+            |ui: Ui<'_>| {
                 (
                     ui.animate(target, Tween::new(1.0, Easing::LINEAR), Default::default()),
                     ui.timer(Duration::from_millis(500)).fired(),
@@ -78,7 +72,7 @@ fn repeated_calls_from_one_site_are_keyed_by_order() {
             &mut context,
             Duration::from_millis(millis),
             [],
-            |mut ui: Ui<'_>| {
+            |ui: Ui<'_>| {
                 targets.map(|target| {
                     (
                         ui.animate(target, tween, Default::default()),
@@ -128,9 +122,61 @@ fn looping_switches_to_target_motion() {
     #[track_caller]
     fn animate(ui: &mut Ui<'_>, duration: Option<f32>, tween: Tween) -> f32 {
         match duration {
-            Some(duration) => ui.animate_loop(Tween::new(duration, Easing::Function(|t| (t, 1.0)))),
+            Some(duration) => ui.animate_loop(Tween::new(duration, Easing::Function(|t| (t, 1.0)))).value(),
             None => ui.animate(1.0, tween, Default::default()),
         }
+    }
+}
+
+#[test]
+fn animation_loop_pause_and_reset() {
+    let (mut tree, mut context) = tree(Size::uniform(10.0));
+    let tween = Tween::new(1.0, Easing::LINEAR);
+
+    #[derive(Clone, Copy)]
+    enum Action {
+        None,
+        Pause,
+        Resume,
+        Reset,
+    }
+
+    for (millis, action, expected, cycles, paused, active) in [
+        (0, Action::None, 0.0, 0, false, true),
+        (250, Action::Pause, 0.25, 0, true, false),
+        (750, Action::None, 0.25, 0, true, false),
+        (750, Action::Reset, 0.0, 0, true, false),
+        (1000, Action::None, 0.0, 0, true, false),
+        (1000, Action::Resume, 0.0, 0, false, true),
+        (1250, Action::None, 0.25, 0, false, true),
+        (2500, Action::Pause, 0.5, 1, true, false),
+        (3000, Action::Resume, 0.5, 1, false, true),
+        (3750, Action::None, 0.25, 2, false, true),
+        (4000, Action::Reset, 0.0, 0, false, true),
+        (4250, Action::None, 0.25, 0, false, true),
+    ] {
+        for step in [action, Action::None] {
+            let (value, count, is_paused) = render_inputs(
+                &mut tree,
+                &mut context,
+                Duration::from_millis(millis),
+                [],
+                |ui: Ui<'_>| {
+                    let mut anim = ui.animate_loop(tween);
+                    let mut root = ui.layout(());
+                    root.child().insert(());
+                    match step {
+                        Action::None => {}
+                        Action::Pause => anim.set_paused(true),
+                        Action::Resume => anim.set_paused(false),
+                        Action::Reset => anim.reset(),
+                    }
+                    (anim.value(), anim.cycles(), anim.paused())
+                },
+            );
+            assert_eq!((value, count, is_paused), (expected, cycles, paused), "{millis}ms");
+        }
+        assert_eq!(tree.has_pending_redraw(), active, "{millis}ms");
     }
 }
 
@@ -694,32 +740,53 @@ fn reparented_motion_continues_from_its_screen_position() {
 }
 
 #[test]
-fn intervals_count_and_reset() {
+fn intervals_count_pause_and_reset() {
     let (mut tree, mut context) = tree(Size::uniform(1.0));
-    for (millis, edited, count, fired, wake) in [
-        (0, false, 0, false, 500),
-        (500, false, 1, true, 1000),
-        (1100, false, 2, true, 1500),
+
+    #[derive(Clone, Copy)]
+    enum Action {
+        None,
+        Pause,
+        Resume,
+        Reset,
+    }
+
+    for (millis, action, count, fired, paused, wake) in [
+        (0, Action::None, 0, false, false, Some(500)),
+        (500, Action::None, 1, true, false, Some(1000)),
+        (1100, Action::None, 2, true, false, Some(1500)),
         // resetting counts from now
-        (1200, true, 0, false, 1700),
-        (1500, false, 0, false, 1700),
-        (1700, false, 1, true, 2200),
+        (1200, Action::Reset, 0, false, false, Some(1700)),
+        (1500, Action::Pause, 0, false, true, None),
+        (2500, Action::None, 0, false, true, None),
+        (2500, Action::Resume, 0, false, false, Some(2700)),
+        (2700, Action::None, 1, true, false, Some(3200)),
+        (2800, Action::Pause, 1, false, true, None),
+        (2900, Action::Reset, 0, false, true, None),
+        (3500, Action::None, 0, false, true, None),
+        (3500, Action::Resume, 0, false, false, Some(4000)),
+        (4000, Action::None, 1, true, false, Some(4500)),
     ] {
         let result = render_inputs(
             &mut tree,
             &mut context,
             Duration::from_millis(millis),
             [],
-            |mut ui: Ui<'_>| {
+            |ui: Ui<'_>| {
                 let mut blink = ui.interval(Duration::from_millis(500));
-                if edited {
-                    blink.reset();
+                let mut root = ui.layout(());
+                root.child().insert(());
+                match action {
+                    Action::None => {}
+                    Action::Pause => blink.set_paused(true),
+                    Action::Resume => blink.set_paused(false),
+                    Action::Reset => blink.reset(),
                 }
-                (blink.count(), blink.fired())
+                (blink.count(), blink.fired(), blink.paused())
             },
         );
-        assert_eq!(result, (count, fired), "{millis}ms");
-        assert_eq!(tree.next_timer_deadline(), Some(Duration::from_millis(wake)));
+        assert_eq!(result, (count, fired, paused), "{millis}ms");
+        assert_eq!(tree.next_timer_deadline(), wake.map(Duration::from_millis), "{millis}ms");
     }
 }
 

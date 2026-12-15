@@ -28,7 +28,7 @@ impl View {
         let mut stage = ui.layout(());
         stage.clip();
         stage.insert(Rectangle::new().background(colors::TRACK));
-        self.dock.build(
+        let phase = self.dock.build(
             stage.child().ui(),
             &[("custom shader", 0), (knot::View::TITLE, 1), (tiles::View::TITLE, 2)],
             |ui, selected| {
@@ -46,13 +46,12 @@ impl View {
             },
         );
         if self.dock.selected == 0 {
-            let phase = self.dock.phase;
             stage.paint(move |cx, area| cx.context_mut().paint(area, &Interference { phase }));
         } else {
             match self.dock.selected {
-                1 => self.knot.build(stage.child().ui(), self.dock.phase),
-                _ => self.tiles.build(stage.child().ui(), self.dock.phase),
-            };
+                1 => self.knot.build(stage.child().ui(), phase),
+                _ => self.tiles.build(stage.child().ui(), phase),
+            }
         }
         // a toggled panel blurring the figure behind it
         if self.blur && matches!(self.dock.selected, 1 | 2) {
@@ -71,12 +70,12 @@ impl View {
                 .pad(sz::LG);
             panel.clip();
             panel.insert(BackdropBlur::new(8.0));
-            panel.insert(Rectangle::new().border(Border::solid(1.0, colors::TEXT_DIM)));
+            panel.insert(Rectangle::new().border(Border::new(1.0, colors::TEXT_DIM)));
             panel
                 .child()
                 .insert(Text::new("8px backdrop blur").style(TextStyle::new().size(sz::SM).color(colors::TEXT)));
         }
-        stage.insert(Rectangle::new().border(Border::solid(1.0, colors::BORDER)));
+        stage.insert(Rectangle::new().border(Border::new(1.0, colors::BORDER)));
     }
 }
 

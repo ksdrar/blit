@@ -156,13 +156,8 @@ impl<'state, T: Scalar> ScrollList<'state, T> {
                 ui.node(track).area().map_or(T::ZERO, |area| cross.extent(area.size()))
             }
         };
-        let mut bounds = Constraints {
-            min: Size::ZERO,
-            max: Size::uniform(T::UNBOUNDED),
-        };
         let width = (cross.extent(size) - gutter).max(T::ZERO);
-        cross.set_extent(&mut bounds.min, width);
-        cross.set_extent(&mut bounds.max, width);
+        let bounds = Constraints::new().axis(cross, width);
         ui.clip();
         let content = ui.layout(VirtualLayout {
             axis,
@@ -422,7 +417,7 @@ impl<C: Context> Drop for List<'_, '_, C> {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ScrollListState<T> {
     inertia: super::Inertia,
     request: Request<T>,
@@ -440,7 +435,7 @@ pub struct ScrollListState<T> {
     scrollbar: ScrollbarState,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Request<T> {
     target: Goal<T>,
     animator: Option<Animator<f32, 1>>,
@@ -448,7 +443,7 @@ struct Request<T> {
     remainder: f32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum Goal<T> {
     #[default]
     None,
@@ -629,7 +624,7 @@ enum Phase {
     Done,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Row<T> {
     top: T,
     extent: T,
@@ -684,7 +679,7 @@ impl<T: Scalar> Window<T> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ScrollbarState {
     scale: f32,
     position: f64,
@@ -1084,10 +1079,7 @@ mod tests {
             |ui: Ui<'_, TestContext>| {
                 // a track at least one unit thick on the right edge
                 let track = |mut ui: Ui<'_, TestContext>| {
-                    ui.constrain(Constraints {
-                        min: Size::uniform(1.0),
-                        max: Size::uniform(f32::INFINITY),
-                    });
+                    ui.fit(blit::Fit::exact(Size::uniform(1.0)));
                 };
                 let mut list = ScrollList::new(&mut *state)
                     .count(count)

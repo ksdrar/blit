@@ -1,6 +1,6 @@
 use std::{hint::black_box, time::Duration};
 
-use blit::{FrameInfo, Size, Tree, Ui, input::Input};
+use blit::{Fit, FrameInfo, Size, Tree, Ui, input::Input};
 use blit_widget::layout::{Sizing, flex};
 
 #[global_allocator]
@@ -24,13 +24,16 @@ fn flex_layout(bencher: divan::Bencher, sizing: &str) {
                 let width = match sizing {
                     "fit" => Sizing::fit(),
                     "grow" => Sizing::grow(),
-                    "capped" => Sizing::grow_range(0.0, 8.0 + (index % 3) as f32 * 8.0),
+                    "capped" => Sizing::Grow {
+                        min: 0.0,
+                        max: 8.0 + (index % 3) as f32 * 8.0,
+                    },
                     _ => unreachable!(),
                 };
                 root.child()
                     .item(flex::item().width(width))
                     .ui()
-                    .measure(|_, bounds| bounds.constrain(Size::new(8.0, 2.0)));
+                    .fit(Fit::exact(Size::new(8.0, 2.0)));
             }
         },
     );
