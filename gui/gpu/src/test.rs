@@ -3,24 +3,48 @@ use blit_gui::image::ImageTiling;
 use super::*;
 use crate::pipeline::FIXED_SHIFT;
 
-#[test]
-fn pipeline_is_valid() {
+pub(crate) fn noop_renderer() -> (wgpu::Device, Renderer) {
     let (device, queue) = wgpu::Device::noop(&Default::default());
-    let mut renderer = Renderer::new(
+    let text = blit_text_parley::Backend::new(blit_text_parley::parley::FontContext {
+        collection: blit_text_parley::parley::fontique::Collection::new(
+            blit_text_parley::parley::fontique::CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            },
+        ),
+        source_cache: Default::default(),
+    });
+    let renderer = Renderer::new(
         device.clone(),
         queue,
         wgpu::TextureFormat::Rgba8Unorm,
-        Box::new(blit_text_parley::Backend::new(blit_text_parley::parley::FontContext {
-            collection: blit_text_parley::parley::fontique::Collection::new(
-                blit_text_parley::parley::fontique::CollectionOptions {
-                    shared: false,
-                    system_fonts: false,
-                },
-            ),
-            source_cache: Default::default(),
-        })),
+        Box::new(text),
         RendererConfig::default(),
     );
+    (device, renderer)
+}
+
+pub(crate) fn target_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+#[test]
+fn pipeline_is_valid() {
+    let (device, mut renderer) = noop_renderer();
     struct State<const BITS: u8> {
         kind: u8,
         used: bool,
@@ -60,21 +84,7 @@ fn pipeline_is_valid() {
             self.used = false;
         }
     }
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: 8,
-            height: 8,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
+    let target = target_texture(&device, 8);
     for _ in 0..2 {
         let bounds = blit::LogicalRect::new(0.0, 0.0, 8.0, 8.0);
         let mut recording = renderer.record(bounds);

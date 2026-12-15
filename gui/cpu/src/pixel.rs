@@ -249,7 +249,8 @@ pub trait Pixel: Copy + 'static {
         Self::blend_alpha_slice(pixels, color, alpha);
     }
 
-    // weighted byte sums must fit the blur accumulator
+    /// the CPU stack blur's physical radius cap; weighted byte sums must fit the blur
+    /// accumulator (the GPU backend caps at 128px)
     const MAX_BLUR_RADIUS: u32 = 2900;
 }
 

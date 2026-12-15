@@ -255,6 +255,7 @@ dependencies = [
  "blit-ui",
  "blit-util",
  "bytemuck",
+ "hashbrown 0.17.1",
  "pollster",
  "wgpu",
 ]

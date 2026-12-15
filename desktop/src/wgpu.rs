@@ -349,6 +349,7 @@ fn make_config(
     let capabilities = surface.get_capabilities(adapter);
     apply_alpha(&mut config, &capabilities.alpha_modes, alpha, warned);
     config.format = choose_format(config.format, &capabilities.formats, remembered)?;
+    config.usage |= capabilities.usages & (wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
     Ok(config)
 }
 

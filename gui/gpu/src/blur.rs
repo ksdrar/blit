@@ -4,10 +4,12 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{DrawContext, PrepareContext, Render, RenderContext, Renderer};
 
-/// the largest physical blur radius supported on GPU; the CPU stack blur is O(1) per pixel
-/// in the radius while the GPU convolution is O(radius), so absurd radii are clamped
-/// (typical backdrop radii are a few logical pixels)
+/// the largest physical blur radius supported on GPU; the CPU stack blur caps at 2900px
 const MAX_PHYSICAL_RADIUS: u32 = 128;
+/// radii above this use the constant-time compute prefix-sum path instead of the shader
+/// convolution loop
+const COMPUTE_RADIUS: u32 = 16;
+const INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 impl Paint<BackdropBlur> for Renderer {
     fn paint(&mut self, bounds: LogicalRect, blur: &BackdropBlur) {
@@ -26,8 +28,6 @@ fn draw(radius: &usize, cx: &mut DrawContext<'_>) {
     }
 }
 
-/// converts a logical blur radius to the physical kernel radius: rounded at the replay
-/// scale, clamped to MAX_PHYSICAL_RADIUS, and None for radii that round to zero
 fn physical_radius(logical: f32, scale: f32) -> Option<u32> {
     if !logical.is_finite() || logical <= 0.0 {
         return None;
@@ -54,18 +54,47 @@ fn expanded_rect(bounds: PhysicalRect, radius: u32) -> PhysicalRect {
 struct BlurRenderer {
     horizontal: wgpu::RenderPipeline,
     vertical: wgpu::RenderPipeline,
+    composite: wgpu::RenderPipeline,
+    compute: wgpu::ComputePipeline,
+    compute_layout: wgpu::BindGroupLayout,
     params_layout: wgpu::BindGroupLayout,
     textures_layout: wgpu::BindGroupLayout,
     intermediate: Option<(wgpu::Texture, wgpu::TextureView)>,
+    extended: Option<(wgpu::Texture, wgpu::TextureView)>,
+    textures: Option<TextureGroups>,
+    compute_slots: Vec<Option<ComputeSlot>>,
+    parameters: Vec<ParameterSlot>,
+    parameters_used: usize,
+    max_size: u32,
+}
+
+struct TextureGroups {
+    size: [u32; 2],
+    horizontal: wgpu::BindGroup,
+    vertical: wgpu::BindGroup,
+}
+
+struct ParameterSlot {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+struct ComputeSlot {
+    passes: [ComputePass; 4],
+}
+
+struct ComputePass {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 struct Prepared {
-    params: wgpu::BindGroup,
-    horizontal_textures: wgpu::BindGroup,
-    vertical_textures: wgpu::BindGroup,
-    expanded: PhysicalRect,
+    parameter: usize,
     intermediate: wgpu::TextureView,
+    scissor: PhysicalRect,
     size: [u32; 2],
+    compute: bool,
+    workgroups: [u32; 4],
 }
 
 #[repr(C)]
@@ -73,7 +102,76 @@ struct Prepared {
 struct Params {
     radius: i32,
     clip: u32,
-    padding: [u32; 2],
+    origin: [i32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComputeParams {
+    radius: u32,
+    length: u32,
+    vertical: u32,
+    forward: u32,
+    origin: i32,
+    line_offset: i32,
+    clamp_start: i32,
+    clamp_end: i32,
+    padding: [u32; 4],
+}
+
+fn compute_pass(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    source: &wgpu::TextureView,
+    destination: &wgpu::TextureView,
+) -> ComputePass {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("blit gpu blur compute parameters"),
+        size: size_of::<ComputeParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("blit gpu blur compute"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(source),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(destination),
+            },
+        ],
+    });
+    ComputePass { buffer, bind_group }
+}
+
+fn texture_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    stage: &wgpu::TextureView,
+    original: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("blit gpu blur textures"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(stage),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(original),
+            },
+        ],
+    })
 }
 
 impl Render for BlurRenderer {
@@ -117,7 +215,7 @@ impl Render for BlurRenderer {
             bind_group_layouts: &[Some(cx.layout()), Some(&params_layout), Some(&textures_layout)],
             immediate_size: 0,
         });
-        let pipeline = |entry_point| {
+        let pipeline = |entry_point, format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("blit gpu backdrop blur"),
                 layout: Some(&layout),
@@ -138,7 +236,7 @@ impl Render for BlurRenderer {
                     entry_point: Some(entry_point),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: cx.format(),
+                        format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -147,12 +245,73 @@ impl Render for BlurRenderer {
                 cache: None,
             })
         };
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit gpu backdrop blur compute"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("blur_compute.wgsl").into()),
+        });
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit gpu blur compute"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: INTERMEDIATE_FORMAT,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let compute_layout_pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit gpu backdrop blur compute"),
+            bind_group_layouts: &[Some(&compute_layout)],
+            immediate_size: 0,
+        });
+        let compute = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("blit gpu backdrop blur compute"),
+            layout: Some(&compute_layout_pipeline),
+            module: &compute_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         Self {
-            horizontal: pipeline("horizontal"),
-            vertical: pipeline("vertical"),
+            horizontal: pipeline("horizontal", INTERMEDIATE_FORMAT),
+            vertical: pipeline("vertical", cx.format()),
+            composite: pipeline("composite", cx.format()),
+            compute,
+            compute_layout,
             params_layout,
             textures_layout,
             intermediate: None,
+            extended: None,
+            textures: None,
+            compute_slots: Vec::new(),
+            parameters: Vec::new(),
+            parameters_used: 0,
+            max_size: device.limits().max_texture_dimension_2d,
         }
     }
 
@@ -175,75 +334,218 @@ impl Render for BlurRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: cx.format(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                format: INTERMEDIATE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             self.intermediate = Some((texture, view));
+            self.textures = None;
+            self.compute_slots.clear();
         }
-        let intermediate = &self.intermediate.as_ref().unwrap().1;
-        let texture_group = |stage: &wgpu::TextureView, original: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("blit gpu blur textures"),
-                layout: &self.textures_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(stage),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(original),
-                    },
-                ],
-            })
-        };
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("blit gpu blur parameters"),
-            size: size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let intermediate = self.intermediate.as_ref().unwrap().1.clone();
+        if self.textures.as_ref().is_none_or(|textures| textures.size != cx.size) {
+            // the horizontal pass only samples binding 0: binding 1 must not reference the
+            // intermediate texture it renders into (conflicting usages in one pass)
+            let horizontal = texture_group(device, &self.textures_layout, &source, &source);
+            let vertical = texture_group(device, &self.textures_layout, &intermediate, &source);
+            self.textures = Some(TextureGroups {
+                size: cx.size,
+                horizontal,
+                vertical,
+            });
+        }
+        let screen = PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32);
+        let bounds = cx.bounds.intersection(screen).unwrap_or_default();
+        let expanded = expanded_rect(cx.bounds, *radius)
+            .intersection(screen)
+            .unwrap_or_default();
+        let parameter = self.parameters_used;
+        self.parameters_used += 1;
+        if self.parameters.len() <= parameter {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blit gpu blur parameters"),
+                size: size_of::<Params>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blit gpu blur parameters"),
+                layout: &self.params_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            self.parameters.push(ParameterSlot { buffer, bind_group });
+        }
         cx.queue().write_buffer(
-            &buffer,
+            &self.parameters[parameter].buffer,
             0,
             bytemuck::bytes_of(&Params {
                 radius: *radius as i32,
                 clip: cx.clip,
-                padding: [0; 2],
+                origin: [bounds.x, bounds.y],
             }),
         );
-        let params = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blit gpu blur parameters"),
-            layout: &self.params_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        let screen = PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32);
+        let compute = *radius > COMPUTE_RADIUS
+            && cx.size[0]
+                .checked_add(MAX_PHYSICAL_RADIUS)
+                .is_some_and(|width| width <= self.max_size)
+            && cx.size[1]
+                .checked_add(MAX_PHYSICAL_RADIUS)
+                .is_some_and(|height| height <= self.max_size)
+            && bounds.width > 0
+            && bounds.height > 0
+            && expanded.width > 0
+            && expanded.height > 0;
+        let mut workgroups = [0; 4];
+        if compute {
+            let needed = wgpu::Extent3d {
+                width: cx.size[0] + MAX_PHYSICAL_RADIUS,
+                height: cx.size[1] + MAX_PHYSICAL_RADIUS,
+                depth_or_array_layers: 1,
+            };
+            if self
+                .extended
+                .as_ref()
+                .is_none_or(|(texture, _)| texture.size() != needed)
+            {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("blit gpu blur extended"),
+                    size: needed,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: INTERMEDIATE_FORMAT,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = texture.create_view(&Default::default());
+                self.extended = Some((texture, view));
+                self.compute_slots.clear();
+            }
+            let extended = self.extended.as_ref().unwrap().1.clone();
+            if self.compute_slots.len() <= parameter {
+                self.compute_slots.resize_with(parameter + 1, || None);
+            }
+            if self.compute_slots[parameter].is_none() {
+                let pass = |source: &wgpu::TextureView, destination: &wgpu::TextureView| {
+                    compute_pass(device, &self.compute_layout, source, destination)
+                };
+                let passes = [
+                    pass(&source, &extended),
+                    pass(&extended, &intermediate),
+                    pass(&intermediate, &extended),
+                    pass(&extended, &intermediate),
+                ];
+                self.compute_slots[parameter] = Some(ComputeSlot { passes });
+            }
+            let slot = self.compute_slots[parameter].as_ref().unwrap();
+            workgroups = [
+                expanded.height as u32,
+                expanded.height as u32,
+                bounds.width as u32,
+                bounds.width as u32,
+            ];
+            let values = [
+                ComputeParams {
+                    radius: *radius,
+                    length: bounds.width as u32 + *radius,
+                    vertical: 0,
+                    forward: 0,
+                    origin: bounds.x,
+                    line_offset: expanded.y,
+                    clamp_start: 0,
+                    clamp_end: screen.width - 1,
+                    padding: [0; 4],
+                },
+                ComputeParams {
+                    radius: *radius,
+                    length: bounds.width as u32,
+                    vertical: 0,
+                    forward: 1,
+                    origin: 0,
+                    line_offset: 0,
+                    clamp_start: 0,
+                    clamp_end: 0,
+                    padding: [0; 4],
+                },
+                ComputeParams {
+                    radius: *radius,
+                    length: bounds.height as u32 + *radius,
+                    vertical: 1,
+                    forward: 0,
+                    origin: bounds.y - expanded.y,
+                    line_offset: 0,
+                    clamp_start: 0,
+                    clamp_end: expanded.height - 1,
+                    padding: [0; 4],
+                },
+                ComputeParams {
+                    radius: *radius,
+                    length: bounds.height as u32,
+                    vertical: 1,
+                    forward: 1,
+                    origin: 0,
+                    line_offset: 0,
+                    clamp_start: 0,
+                    clamp_end: 0,
+                    padding: [0; 4],
+                },
+            ];
+            for (pass, value) in slot.passes.iter().zip(values) {
+                cx.queue().write_buffer(&pass.buffer, 0, bytemuck::bytes_of(&value));
+            }
+        }
         Some(Prepared {
-            intermediate: intermediate.clone(),
+            parameter,
+            intermediate,
+            scissor: PhysicalRect::new(bounds.x, expanded.y, bounds.width, expanded.height),
             size: cx.size,
-            params,
-            // the horizontal pass only samples binding 0: binding 1 must not reference the
-            // intermediate texture it renders into (conflicting usages in one pass)
-            horizontal_textures: texture_group(&source, &source),
-            vertical_textures: texture_group(intermediate, &source),
-            expanded: expanded_rect(cx.bounds, *radius)
-                .intersection(screen)
-                .unwrap_or_default(),
+            compute,
+            workgroups,
         })
     }
 
     fn render(&mut self, prepared: &[Prepared], cx: &mut RenderContext<'_>) {
+        let textures = self
+            .textures
+            .as_ref()
+            .expect("blur prepared without texture bind groups");
         for prepared in prepared {
             let intermediate = &prepared.intermediate;
-            // horizontal pass over the fully expanded rect, ignoring clip: the vertical
-            // pass mixes by clip coverage, and its edge texels sample intermediate pixels
-            // from outside the rounded clip, like the CPU span mixing
+            let parameter = &self.parameters[prepared.parameter].bind_group;
+            if prepared.compute {
+                let slot = self.compute_slots[prepared.parameter]
+                    .as_ref()
+                    .expect("compute blur prepared without resources");
+                {
+                    let mut pass = cx.encoder().begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("blit gpu blur compute"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.compute);
+                    for (index, pass_slot) in slot.passes.iter().enumerate() {
+                        pass.set_bind_group(0, &pass_slot.bind_group, &[]);
+                        pass.dispatch_workgroups(prepared.workgroups[index], 1, 1);
+                    }
+                }
+                let pass = cx.pass();
+                pass.set_pipeline(&self.composite);
+                pass.set_bind_group(1, parameter, &[]);
+                pass.set_bind_group(2, &textures.vertical, &[]);
+                pass.draw(0..4, 0..1);
+                continue;
+            }
+            // horizontal pass spans the node's x extent and the vertically expanded rect,
+            // ignoring clip: the vertical pass mixes by clip coverage, and its edge texels
+            // sample intermediate pixels from outside the rounded clip, like the CPU span
+            // mixing
             {
                 let binding = cx.binding;
                 let mut pass = cx.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -261,14 +563,14 @@ impl Render for BlurRenderer {
                 });
                 pass.set_pipeline(&self.horizontal);
                 pass.set_bind_group(0, binding, &[]);
-                pass.set_bind_group(1, &prepared.params, &[]);
-                pass.set_bind_group(2, &prepared.horizontal_textures, &[]);
+                pass.set_bind_group(1, parameter, &[]);
+                pass.set_bind_group(2, &textures.horizontal, &[]);
                 pass.set_viewport(0.0, 0.0, prepared.size[0] as f32, prepared.size[1] as f32, 0.0, 1.0);
                 pass.set_scissor_rect(
-                    prepared.expanded.x.max(0) as u32,
-                    prepared.expanded.y.max(0) as u32,
-                    prepared.expanded.width.max(0) as u32,
-                    prepared.expanded.height.max(0) as u32,
+                    prepared.scissor.x.max(0) as u32,
+                    prepared.scissor.y.max(0) as u32,
+                    prepared.scissor.width.max(0) as u32,
+                    prepared.scissor.height.max(0) as u32,
                 );
                 pass.draw(0..4, 0..1);
             }
@@ -277,14 +579,18 @@ impl Render for BlurRenderer {
             // convex mix of premultiplied pixels stays premultiplied
             let pass = cx.pass();
             pass.set_pipeline(&self.vertical);
-            pass.set_bind_group(1, &prepared.params, &[]);
-            pass.set_bind_group(2, &prepared.vertical_textures, &[]);
+            pass.set_bind_group(1, parameter, &[]);
+            pass.set_bind_group(2, &textures.vertical, &[]);
             pass.draw(0..4, 0..1);
         }
     }
 
     fn reads(&self, radius: &u32, bounds: PhysicalRect) -> Option<PhysicalRect> {
         Some(expanded_rect(bounds, *radius))
+    }
+
+    fn finish_frame(&mut self) {
+        self.parameters_used = 0;
     }
 }
 
@@ -294,46 +600,6 @@ mod test {
     use blit_gui::blur::BackdropBlur;
 
     use super::expanded_rect;
-    use crate::Renderer;
-
-    fn renderer() -> (wgpu::Device, wgpu::Queue, Renderer) {
-        let (device, queue) = wgpu::Device::noop(&Default::default());
-        let text = blit_text_parley::Backend::new(blit_text_parley::parley::FontContext {
-            collection: blit_text_parley::parley::fontique::Collection::new(
-                blit_text_parley::parley::fontique::CollectionOptions {
-                    shared: false,
-                    system_fonts: false,
-                },
-            ),
-            source_cache: Default::default(),
-        });
-        let renderer = Renderer::new(
-            device.clone(),
-            queue.clone(),
-            wgpu::TextureFormat::Rgba8Unorm,
-            Box::new(text),
-            crate::RendererConfig::default(),
-        );
-        (device, queue, renderer)
-    }
-
-    fn target(device: &wgpu::Device, size: u32) -> wgpu::Texture {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-    }
 
     #[test]
     fn expanded_rect_matches_cpu_saturating_growth() {
@@ -350,8 +616,8 @@ mod test {
 
     #[test]
     fn invalid_radii_record_nothing() {
-        let (device, _, mut renderer) = renderer();
-        let target = target(&device, 8);
+        let (device, mut renderer) = crate::test::noop_renderer();
+        let target = crate::test::target_texture(&device, 8);
         for radius in [0.0, -1.0, f32::NAN, f32::INFINITY, 0.4] {
             renderer.paint(blit::LogicalRect::new(0.0, 0.0, 8.0, 8.0), &BackdropBlur::new(radius));
         }
@@ -375,8 +641,8 @@ mod test {
     fn valid_radius_records_one_call() {
         // the reads expansion at the capped radius is covered by expanded_rect above;
         // calls are cleared by reset_frame at the end of render, batches are not
-        let (device, _, mut renderer) = renderer();
-        let target = target(&device, 512);
+        let (device, mut renderer) = crate::test::noop_renderer();
+        let target = crate::test::target_texture(&device, 512);
         renderer.paint(blit::LogicalRect::new(0.0, 0.0, 8.0, 8.0), &BackdropBlur::new(9999.0));
         renderer.render(&target);
         assert_eq!(renderer.batch_count(), 1);

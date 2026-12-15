@@ -1,7 +1,11 @@
-use std::collections::HashMap;
+use std::{
+    borrow::Cow,
+    hash::{BuildHasherDefault, Hasher},
+};
 
 use blit::{LogicalRect, Paint, PhysicalRect, Scale2};
 use blit_gui::text::{FrameText, GlyphFormat, GlyphImage, GlyphKey, GlyphMetrics, TextSystem};
+use hashbrown::HashMap;
 
 use crate::{
     DRAW_TEXT, DrawContext, GlyphInstance, Pipeline, Renderer,
@@ -42,7 +46,7 @@ fn draw(value: &FrameText, cx: &mut DrawContext<'_>) {
         }
         let cached = renderer
             .glyphs
-            .glyph(&renderer.device, &renderer.queue, &mut *renderer.text, prepared.key);
+            .glyph(&renderer.device, &mut *renderer.text, prepared.key);
         if cached.metrics.width == 0 || cached.metrics.height == 0 {
             continue;
         }
@@ -76,10 +80,57 @@ fn draw(value: &FrameText, cx: &mut DrawContext<'_>) {
 const PAGE_SIZE: u32 = 1024;
 const CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
+#[derive(Default)]
+struct GlyphHasher(u64);
+
+impl Hasher for GlyphHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u8(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.0 = (self.0 ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0 ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type GlyphMap = HashMap<GlyphKey, CachedGlyph, BuildHasherDefault<GlyphHasher>>;
+
+struct PendingUpload {
+    page: usize,
+    atlas: [u32; 2],
+    size: [u32; 2],
+    row_bytes: u32,
+    offset: u64,
+    pixels: Cow<'static, [u8]>,
+}
+
 pub struct GlyphAtlas {
     layout: wgpu::BindGroupLayout,
     pages: Vec<Option<Page>>,
-    glyphs: HashMap<GlyphKey, CachedGlyph>,
+    glyphs: GlyphMap,
+    empty: GlyphMap,
+    uploads: Vec<PendingUpload>,
+    upload_data: Vec<u8>,
+    staging: Option<wgpu::Buffer>,
     victims: Vec<(u64, GlyphKey)>,
     frame: u64,
     bytes: u64,
@@ -114,7 +165,11 @@ impl GlyphAtlas {
         Self {
             layout,
             pages: Vec::new(),
-            glyphs: HashMap::new(),
+            glyphs: GlyphMap::default(),
+            empty: GlyphMap::default(),
+            uploads: Vec::new(),
+            upload_data: Vec::new(),
+            staging: None,
             victims: Vec::new(),
             frame: 0,
             bytes: 0,
@@ -127,6 +182,7 @@ impl GlyphAtlas {
     }
 
     pub fn end_frame(&mut self) {
+        let mut evicted = false;
         while self.bytes > CACHE_BYTES {
             let Some((index, _)) = self
                 .pages
@@ -142,26 +198,102 @@ impl GlyphAtlas {
             };
             let page = self.pages[index].take().unwrap();
             self.bytes -= u64::from(page.size[0]) * u64::from(page.size[1]) * if page.color { 4 } else { 1 };
+            evicted = true;
         }
-        self.glyphs.retain(|_, cached| match cached.allocation {
-            Some(_) => self.pages[cached.glyph.page].is_some(),
-            None => cached.last_used == self.frame,
-        });
+        if evicted {
+            self.glyphs.retain(|_, cached| match cached.allocation {
+                Some(_) => self.pages[cached.glyph.page].is_some(),
+                None => false,
+            });
+        }
+        self.empty.retain(|_, cached| cached.last_used == self.frame);
         self.drop_empty_pages();
     }
 
-    pub fn glyph(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        text: &mut dyn TextSystem,
-        key: GlyphKey,
-    ) -> Glyph {
+    /// uploads glyphs rasterized during this frame through one staging buffer and encoder copies
+    pub fn flush_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
+        if self.uploads.is_empty() {
+            return;
+        }
+        self.upload_data.clear();
+        for upload in &mut self.uploads {
+            let row_bytes = upload.row_bytes as usize;
+            let aligned = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+            upload.offset = self.upload_data.len() as u64;
+            upload.row_bytes = aligned as u32;
+            let start = self.upload_data.len();
+            self.upload_data.resize(start + aligned * upload.size[1] as usize, 0);
+            let pixels = upload.pixels.as_ref();
+            for row in 0..upload.size[1] as usize {
+                let source = row * row_bytes;
+                let destination = start + row * aligned;
+                self.upload_data[destination..destination + row_bytes]
+                    .copy_from_slice(&pixels[source..source + row_bytes]);
+            }
+        }
+        let size = self.upload_data.len() as u64;
+        let buffer = match &self.staging {
+            Some(buffer) if buffer.size() >= size => buffer.clone(),
+            _ => {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("blit gpu glyph upload"),
+                    size: size.next_power_of_two().max(256),
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.staging = Some(buffer.clone());
+                buffer
+            }
+        };
+        queue.write_buffer(&buffer, 0, &self.upload_data);
+        for upload in &self.uploads {
+            let texture = &self.pages[upload.page]
+                .as_ref()
+                .expect("glyph upload references an empty atlas page")
+                .texture;
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: upload.offset,
+                        bytes_per_row: Some(upload.row_bytes),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.atlas[0],
+                        y: upload.atlas[1],
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: upload.size[0],
+                    height: upload.size[1],
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.uploads.clear();
+    }
+
+    pub fn discard_uploads(&mut self) {
+        self.uploads.clear();
+    }
+
+    pub fn glyph(&mut self, device: &wgpu::Device, text: &mut dyn TextSystem, key: GlyphKey) -> Glyph {
         if let Some(cached) = self.glyphs.get_mut(&key) {
             cached.last_used = self.frame;
             if cached.allocation.is_some() {
                 self.pages[cached.glyph.page].as_mut().unwrap().last_used = self.frame;
             }
+            return cached.glyph;
+        }
+        if let Some(cached) = self.empty.get_mut(&key) {
+            cached.last_used = self.frame;
             return cached.glyph;
         }
 
@@ -189,7 +321,7 @@ impl GlyphAtlas {
                 page: 0,
                 color,
             };
-            self.glyphs.insert(
+            self.empty.insert(
                 key,
                 CachedGlyph {
                     glyph,
@@ -298,29 +430,14 @@ impl GlyphAtlas {
         self.drop_empty_pages();
 
         let atlas = allocation.position;
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.pages[page].as_ref().unwrap().texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: atlas[0],
-                    y: atlas[1],
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * channels),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        self.uploads.push(PendingUpload {
+            page,
+            atlas,
+            size: [width, height],
+            row_bytes: width * channels,
+            offset: 0,
+            pixels,
+        });
 
         let glyph = Glyph {
             metrics,
@@ -478,7 +595,7 @@ mod tests {
                 last_used: atlas.frame,
             },
         );
-        atlas.glyphs.insert(
+        atlas.empty.insert(
             keys[1],
             CachedGlyph {
                 glyph: Glyph {
@@ -495,7 +612,7 @@ mod tests {
         for retained in [true, false] {
             atlas.end_frame();
             assert_eq!(atlas.pages.len(), usize::from(retained));
-            assert_eq!(atlas.glyphs.len(), if retained { 2 } else { 0 });
+            assert_eq!(atlas.glyphs.len() + atlas.empty.len(), if retained { 2 } else { 0 });
             assert_eq!(
                 atlas.bytes,
                 if retained {

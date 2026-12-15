@@ -41,6 +41,10 @@ struct ContentOutput {
 @group(0) @binding(4) var<storage, read> glyphs: array<GlyphInstance>;
 @group(0) @binding(5) var<storage, read> mesh_data: array<vec4<u32>>;
 @group(1) @binding(0) var image_texture: texture_2d<f32>;
+@group(1) @binding(1) var image_sampler_cc: sampler;
+@group(1) @binding(2) var image_sampler_wc: sampler;
+@group(1) @binding(3) var image_sampler_cw: sampler;
+@group(1) @binding(4) var image_sampler_ww: sampler;
 
 const OUTSET_SHADOW: u32 = 1u;
 const INSET_SHADOW: u32 = 2u;
@@ -213,6 +217,27 @@ fn sample_image(instance: Instance, position: vec2<f32>) -> vec4<f32> {
     let size = instance.radii.zw;
     let phase = bitcast<vec2<f32>>(instance.data.zw);
     var source = phase + (floor(position) - instance.draw.xy) * instance.params.xy;
+    let texture_size = vec2<f32>(textureDimensions(image_texture));
+    let texture_offset = bitcast<vec2<u32>>(instance.radii.xy);
+    if all(texture_offset == vec2<u32>(0u)) && all(size == texture_size) {
+        let uv = (source + vec2(0.5)) / size;
+        var color = vec4(0.0);
+        if wrap_x {
+            if wrap_y {
+                color = textureSampleLevel(image_texture, image_sampler_ww, uv, 0.0);
+            } else {
+                color = textureSampleLevel(image_texture, image_sampler_wc, uv, 0.0);
+            }
+        } else if wrap_y {
+            color = textureSampleLevel(image_texture, image_sampler_cw, uv, 0.0);
+        } else {
+            color = textureSampleLevel(image_texture, image_sampler_cc, uv, 0.0);
+        }
+        if (instance.data.y & 8u) != 0u {
+            return instance.border_color * color.r;
+        }
+        return color;
+    }
     source.x = image_source(source.x, size.x, wrap_x);
     source.y = image_source(source.y, size.y, wrap_y);
     let first = floor(source);
@@ -266,10 +291,17 @@ fn fill_color(color: vec4<f32>, gradient: u32, position: vec2<f32>, shape: vec4<
         let minimum = dot(min(direction, vec2(0.0)), shape.zw);
         value = dot(direction, position - shape.xy) - minimum;
     }
-    var index = gradient - 1u;
-    while index + 2u < start.end && value >= stops[index + 1u].position {
-        index += 1u;
+    var low = gradient - 1u;
+    var high = start.end - 2u;
+    while low < high {
+        let mid = (low + high + 1u) / 2u;
+        if value >= stops[mid].position {
+            low = mid;
+        } else {
+            high = mid - 1u;
+        }
     }
+    let index = low;
     let first = stops[index];
     let second = stops[index + 1u];
     let amount = clamp((value - first.position) / (second.position - first.position), 0.0, 1.0);
@@ -282,6 +314,17 @@ fn fill_color(color: vec4<f32>, gradient: u32, position: vec2<f32>, shape: vec4<
     let threshold = (f32(BAYER[(pixel.y & 3u) * 4u + (pixel.x & 3u)]) + 0.5) / 16.0;
     let rgb = floor(blended.rgb * GRADIENT_LEVELS + vec3(threshold)) / GRADIENT_LEVELS;
     return vec4(clamp(rgb, vec3(0.0), vec3(blended.a)), blended.a);
+}
+
+fn background_fill(instance: Instance, position: vec2<f32>) -> vec4<f32> {
+    return fill_color(
+        instance.inner_color,
+        instance.data.y,
+        position,
+        instance.shape,
+        (instance.data.w & CONIC_BACKGROUND) != 0u,
+        instance.params.y,
+    );
 }
 
 @fragment
@@ -352,29 +395,40 @@ fn content(input: ContentOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let background = fill_color(instance.inner_color, instance.data.y, position, instance.shape, (instance.data.w & CONIC_BACKGROUND) != 0u, instance.params.y);
-    var color = background;
     let border_width = instance.params.x;
-    if border_width > 0.0 {
-        let border_fill = fill_color(instance.border_color, instance.data.z, position, instance.shape, (instance.data.w & CONIC_BORDER) != 0u, instance.params.z);
-        let border = border_fill + background * (1.0 - border_fill.a);
-
-        let inner_size = instance.shape.zw - vec2(border_width * 2.0);
-        var inner_coverage = 0.0;
-        if inner_size.x > 0.0 && inner_size.y > 0.0 {
-            let inner_rect = vec4(
-                instance.shape.xy + vec2(border_width),
-                inner_size,
-            );
-            inner_coverage = rounded_coverage(
-                position,
-                inner_rect,
-                max(instance.radii - vec4(border_width), vec4(0.0)),
-            );
-        }
-        color = mix(border, background, inner_coverage);
+    if border_width <= 0.0 {
+        return background_fill(instance, position) * coverage;
     }
-    return color * coverage;
+    let inner_size = instance.shape.zw - vec2(border_width * 2.0);
+    var inner_coverage = 0.0;
+    if inner_size.x > 0.0 && inner_size.y > 0.0 {
+        let inner_rect = vec4(
+            instance.shape.xy + vec2(border_width),
+            inner_size,
+        );
+        inner_coverage = rounded_coverage(
+            position,
+            inner_rect,
+            max(instance.radii - vec4(border_width), vec4(0.0)),
+        );
+    }
+    if inner_coverage >= 1.0 {
+        return background_fill(instance, position) * coverage;
+    }
+    let border_fill = fill_color(
+        instance.border_color,
+        instance.data.z,
+        position,
+        instance.shape,
+        (instance.data.w & CONIC_BORDER) != 0u,
+        instance.params.z,
+    );
+    if inner_coverage <= 0.0 && border_fill.a >= 1.0 {
+        return border_fill * coverage;
+    }
+    let fill = background_fill(instance, position);
+    let border = border_fill + fill * (1.0 - border_fill.a);
+    return mix(border, fill, inner_coverage) * coverage;
 }
 
 @fragment

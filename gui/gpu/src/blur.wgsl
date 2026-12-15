@@ -1,7 +1,7 @@
 struct BlurParams {
     radius: i32,
     clip: u32,
-    padding: vec2<u32>,
+    origin: vec2<i32>,
 }
 
 @group(1) @binding(0) var<uniform> params: BlurParams;
@@ -40,6 +40,15 @@ fn horizontal(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
 fn vertical(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pos = vec2<i32>(position.xy);
     let blurred = blur_axis(pos, false);
+    let center = textureLoad(original, pos, 0);
+    let coverage = clip_coverage(position.xy, params.clip);
+    return mix(center, blurred, coverage);
+}
+
+@fragment
+fn composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let pos = vec2<i32>(position.xy);
+    let blurred = textureLoad(stage, pos - params.origin, 0);
     let center = textureLoad(original, pos, 0);
     let coverage = clip_coverage(position.xy, params.clip);
     return mix(center, blurred, coverage);

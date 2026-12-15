@@ -6,7 +6,7 @@ use blit_gui::{
 };
 use bytemuck::{Pod, Zeroable};
 
-use crate::Renderer;
+use crate::{Renderer, render::SnapshotSlot};
 
 pub const INITIAL_INSTANCES: u64 = 256;
 pub const INITIAL_GLYPHS: u64 = 256;
@@ -152,7 +152,7 @@ pub enum Batch {
     Custom(usize),
     /// copies a framebuffer region into a retained snapshot slot at this display-list position
     Capture {
-        slot: u32,
+        slot: SnapshotSlot,
         area: crate::PhysicalRect,
     },
 }
@@ -167,9 +167,43 @@ pub struct Snapshot {
 
 pub struct StoredImage {
     pub handle: ImageHandle,
-    pub bind_group: wgpu::BindGroup,
+    pub filter_bind_group: wgpu::BindGroup,
     pub mask_color: Option<Color>,
     pub texture_origin: [u32; 2],
+}
+
+pub fn image_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    samplers: &[wgpu::Sampler; 4],
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("blit gpu image"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&samplers[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&samplers[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(&samplers[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&samplers[3]),
+            },
+        ],
+    })
 }
 
 pub fn grow_buffer<T>(device: &wgpu::Device, buffer: &mut wgpu::Buffer, items: &[T], label: &str) {

@@ -11,6 +11,26 @@ use crate::{Batch, Effects, Renderer, pipeline::Snapshot, timestamp::ActivePass}
 /// texture, so the count is capped rather than growing without bound
 pub const MAX_SNAPSHOTS: u32 = 8;
 
+/// a validated retained-snapshot slot
+///
+/// values must be below MAX_SNAPSHOTS; construct one with SnapshotSlot::new.
+/// slots are global to the renderer, so independent custom renderers must coordinate
+/// allocation across themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SnapshotSlot(u32);
+
+impl SnapshotSlot {
+    /// returns a slot in 0..MAX_SNAPSHOTS, or None outside that range
+    pub fn new(slot: u32) -> Option<Self> {
+        (slot < MAX_SNAPSHOTS).then_some(Self(slot))
+    }
+
+    /// raw slot index
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// a framebuffer region to retain for sampling later in the same frame
 ///
 /// the region is intersected with the framebuffer; an empty region captures nothing.
@@ -19,10 +39,34 @@ pub const MAX_SNAPSHOTS: u32 = 8;
 /// captured from, and composite with the renderer's premultiplied-alpha conventions
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capture {
+    area: PhysicalRect,
+    slot: SnapshotSlot,
+}
+
+impl Capture {
+    /// creates a capture request for area in slot
+    pub fn new(area: PhysicalRect, slot: SnapshotSlot) -> Self {
+        Self { area, slot }
+    }
+
+    /// framebuffer region to retain
+    pub fn area(self) -> PhysicalRect {
+        self.area
+    }
+
+    /// retained slot
+    pub fn slot(self) -> SnapshotSlot {
+        self.slot
+    }
+}
+
+/// a retained snapshot view and the region valid in it
+#[derive(Clone, Copy, Debug)]
+pub struct SnapshotRef<'a> {
+    /// retained snapshot texture view
+    pub view: &'a wgpu::TextureView,
+    /// region valid in the view
     pub area: PhysicalRect,
-    /// retained slot, in `0..MAX_SNAPSHOTS`; slots are global to the renderer, not
-    /// per-renderer, so independent custom renderers must coordinate slot allocation
-    pub slot: u32,
 }
 
 /// prepares GPU resources and encodes ordered drawing commands
@@ -45,11 +89,13 @@ pub trait Render: Sized + 'static {
     /// uploads accumulated resources after all commands have been prepared
     fn upload(&mut self, _: &wgpu::Device, _: &wgpu::Queue) {}
 
-    /// declares framebuffer pixels read before this command draws and prevents batching
+    /// declares framebuffer pixels read ephemerally before this command draws and
+    /// prevents batching
     ///
-    /// the declared pixels are copied into the shared snapshot texture immediately before
-    /// this command draws, overwriting any previous reader's copy; sample them through
-    /// PrepareContext::source while preparing this command
+    /// use this for framebuffer reads that only this command needs: the pixels are copied
+    /// into one shared snapshot texture immediately before the command draws, overwriting
+    /// any previous reader's copy, and are sampled through PrepareContext::source. use
+    /// capture() instead when the copy must remain valid for later commands
     fn reads(&self, _: &Self::Input, _: PhysicalRect) -> Option<PhysicalRect> {
         None
     }
@@ -60,10 +106,11 @@ pub trait Render: Sized + 'static {
     /// the copy happens at this command's position in display-list order, before the
     /// command draws, and is recorded whether or not prepare returns a draw (a
     /// capture-only command may return None from prepare), provided the declaring command
-    /// itself is visible (not fully clipped away). an empty or off-screen region captures
-    /// nothing and does not disturb the slot's previous contents. the slot stays valid
-    /// until it is captured again or the frame ends; sampling a slot in the same call that
-    /// captures it sees the new copy (the framebuffer as of before this command drew)
+    /// is visible after screen and rectangular clip clipping; rounded clip coverage does
+    /// not suppress the copy. an empty or off-screen region captures nothing and does not
+    /// disturb the slot's previous contents. the slot stays valid until it is captured
+    /// again or the frame ends; sampling a slot in the same call that captures it sees the
+    /// new copy (the framebuffer as of before this command drew)
     fn capture(&self, _: &Self::Input, _: PhysicalRect) -> Option<Capture> {
         None
     }
@@ -106,21 +153,25 @@ impl PrepareContext<'_> {
         self.reads
             .and_then(|_| self.renderer.effects.as_ref().map(|effect| &effect.source))
     }
-    /// retained snapshot view and the region captured into it this frame, if a capture
+    /// retained snapshot view and the region recorded into it this frame, if a capture
     /// for the slot was already recorded earlier in display-list order
     ///
     /// bind groups made from the view must live in Prepared state, not in persistent
     /// renderer state: slot textures are recreated lazily at the first capture of a frame
     /// at a new size. pixels are linear premultiplied output-format texels at framebuffer
-    /// coordinates, sampled with textureLoad (the texture layout is not filterable)
-    pub fn snapshot(&self, slot: u32) -> Option<(&wgpu::TextureView, PhysicalRect)> {
-        self.renderer
-            .snapshots
-            .get(slot as usize)
-            .and_then(|snapshot| snapshot.as_ref())
-            .and_then(|snapshot| snapshot.valid_area.map(|area| (&snapshot.view, area)))
+    /// coordinates, sampled with textureLoad. use RenderContext::executed_snapshot for
+    /// the area after a mid-frame recapture
+    pub fn recorded_snapshot(&self, slot: SnapshotSlot) -> Option<SnapshotRef<'_>> {
+        let snapshot = self.renderer.snapshots.get(slot.get() as usize)?.as_ref()?;
+        Some(SnapshotRef {
+            view: &snapshot.view,
+            area: snapshot.valid_area?,
+        })
     }
-    /// bind group layout for sampling snapshot and image textures with textureLoad
+    /// bind group layout for sampling one snapshot or image texture with textureLoad
+    ///
+    /// the layout has one non-filterable texture binding (binding 0); renderers that
+    /// combine multiple textures must create their own layout
     pub fn texture_layout(&self) -> &wgpu::BindGroupLayout {
         &self.renderer.texture_bind_group_layout
     }
@@ -177,13 +228,6 @@ impl DrawContext<'_> {
                 slot: capture.slot,
             })
         });
-        if let Some(capture) = capture {
-            assert!(
-                capture.slot < MAX_SNAPSHOTS,
-                "snapshot slot {} exceeds the maximum of {MAX_SNAPSHOTS}",
-                capture.slot
-            );
-        }
         if context.reads.is_some() || capture.is_some() {
             context.renderer.effects(context.size);
         }
@@ -197,6 +241,7 @@ impl DrawContext<'_> {
                 slot: capture.slot,
                 area: capture.area,
             });
+            context.renderer.uses_effects = true;
         }
         if let Some(value) = state.value.prepare(input, &mut context) {
             let start = state.prepared.len();
@@ -216,6 +261,9 @@ impl DrawContext<'_> {
                 previous.range.end += 1;
                 previous.bounds = previous.bounds.union(bounds);
             } else {
+                if context.reads.is_some() {
+                    context.renderer.uses_effects = true;
+                }
                 let call = context.renderer.calls.len();
                 context.renderer.calls.push(Call {
                     renderer: index,
@@ -247,8 +295,8 @@ pub struct RenderContext<'a> {
     pub(super) binding: &'a wgpu::BindGroup,
     pub(super) timestamps: Option<ActivePass>,
     pub(super) snapshots: &'a [Option<Snapshot>],
-    // per-slot areas whose captures have executed so far in this frame, in execution order
-    pub(super) executed: Vec<Option<PhysicalRect>>,
+    // most recent executed capture area per slot in this frame
+    pub(super) executed: [Option<PhysicalRect>; MAX_SNAPSHOTS as usize],
 }
 
 impl RenderContext<'_> {
@@ -292,18 +340,17 @@ impl RenderContext<'_> {
         &mut self.encoder
     }
 
-    /// retained snapshot view and the region captured into it this frame, if a capture
-    /// for the slot already executed earlier in display-list order; the area is the one
-    /// most recently executed, which may differ from PrepareContext::snapshot's
-    /// record-time area after a mid-frame recapture. see PrepareContext::snapshot for
-    /// lifetime and sampling conventions
-    pub fn snapshot(&self, slot: u32) -> Option<(&wgpu::TextureView, PhysicalRect)> {
-        let area = self.executed.get(slot as usize).copied().flatten()?;
-        let snapshot = self
-            .snapshots
-            .get(slot as usize)
-            .and_then(|snapshot| snapshot.as_ref())?;
-        Some((&snapshot.view, area))
+    /// retained snapshot view and the area whose capture already executed earlier in
+    /// display-list order; the area is the most recently executed one, which may differ
+    /// from PrepareContext::recorded_snapshot's area after a mid-frame recapture. see
+    /// PrepareContext::recorded_snapshot for lifetime and sampling conventions
+    pub fn executed_snapshot(&self, slot: SnapshotSlot) -> Option<SnapshotRef<'_>> {
+        let area = self.executed.get(slot.get() as usize).copied().flatten()?;
+        let snapshot = self.snapshots.get(slot.get() as usize)?.as_ref()?;
+        Some(SnapshotRef {
+            view: &snapshot.view,
+            area,
+        })
     }
 }
 
@@ -375,12 +422,8 @@ impl Drop for ErasedRenderer {
 impl Renderer {
     /// returns the retained snapshot for a slot at the current frame size, allocating or
     /// recreating its texture when the size changed since it was last captured into
-    pub(super) fn snapshot_texture(&mut self, slot: u32, size: [u32; 2]) -> &mut Snapshot {
-        assert!(
-            slot < MAX_SNAPSHOTS,
-            "snapshot slot {slot} exceeds the maximum of {MAX_SNAPSHOTS}"
-        );
-        let index = slot as usize;
+    pub(super) fn snapshot_texture(&mut self, slot: SnapshotSlot, size: [u32; 2]) -> &mut Snapshot {
+        let index = slot.get() as usize;
         if self.snapshots.len() <= index {
             self.snapshots.resize_with(index + 1, || None);
         }
@@ -512,43 +555,23 @@ pub(crate) type Replay = fn(usize, &mut DrawContext<'_>);
 mod test {
     use super::*;
 
-    fn noop_renderer() -> Renderer {
-        let (device, queue) = wgpu::Device::noop(&Default::default());
-        let text = blit_text_parley::Backend::new(blit_text_parley::parley::FontContext {
-            collection: blit_text_parley::parley::fontique::Collection::new(
-                blit_text_parley::parley::fontique::CollectionOptions {
-                    shared: false,
-                    system_fonts: false,
-                },
-            ),
-            source_cache: Default::default(),
-        });
-        Renderer::new(
-            device,
-            queue,
-            wgpu::TextureFormat::Rgba8Unorm,
-            Box::new(text),
-            crate::RendererConfig::default(),
-        )
-    }
-
     #[test]
     fn snapshot_texture_recreates_on_resize_and_resets_validity() {
-        let mut renderer = noop_renderer();
-        let snapshot = renderer.snapshot_texture(3, [8, 8]);
+        let (_, mut renderer) = crate::test::noop_renderer();
+        let snapshot = renderer.snapshot_texture(SnapshotSlot::new(3).unwrap(), [8, 8]);
         snapshot.valid_area = Some(PhysicalRect::new(0, 0, 8, 8));
         assert_eq!(snapshot.texture.size().width, 8);
         // sparse slots stay unallocated
         assert_eq!(renderer.snapshots.len(), 4);
         assert!(renderer.snapshots[1].is_none());
-        let snapshot = renderer.snapshot_texture(3, [16, 16]);
+        let snapshot = renderer.snapshot_texture(SnapshotSlot::new(3).unwrap(), [16, 16]);
         assert_eq!(snapshot.texture.size().width, 16);
         assert_eq!(snapshot.valid_area, None);
     }
 
     #[test]
-    #[should_panic(expected = "exceeds the maximum")]
-    fn snapshot_slot_cap_panics() {
-        noop_renderer().snapshot_texture(MAX_SNAPSHOTS, [8, 8]);
+    fn snapshot_slot_cap_is_unrepresentable() {
+        assert!(SnapshotSlot::new(MAX_SNAPSHOTS).is_none());
+        assert_eq!(SnapshotSlot::new(MAX_SNAPSHOTS - 1).unwrap().get(), MAX_SNAPSHOTS - 1);
     }
 }

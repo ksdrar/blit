@@ -54,7 +54,7 @@ impl View {
                 _ => self.tiles.build(stage.child().ui(), self.dock.phase),
             };
         }
-        // mirror the CPU ribbons page: a toggled panel blurring the figure behind it
+        // a toggled panel blurring the figure behind it
         if self.blur && matches!(self.dock.selected, 1 | 2) {
             let stage_id = stage.id();
             let mut panel = stage

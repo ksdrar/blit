@@ -17,7 +17,7 @@ use blit_text_parley::parley::{
     FontContext, FontFamilyName,
     fontique::{Blob, Collection, CollectionOptions, SourceCache},
 };
-use blit_wgpu::{Capture, DrawContext, PrepareContext, Render, RenderContext, Renderer, RendererConfig};
+use blit_wgpu::{Capture, DrawContext, PrepareContext, Render, RenderContext, Renderer, RendererConfig, SnapshotSlot};
 
 #[test]
 fn renders_primitives_and_rebuilds_frames() {
@@ -531,6 +531,11 @@ fn readback_pixels(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Te
     (bytes, row_bytes as usize)
 }
 
+fn pixel_at(bytes: &[u8], row_bytes: usize, x: usize, y: usize) -> [u8; 4] {
+    let start = y * row_bytes + x * 4;
+    <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
+}
+
 /// mode 0 captures the framebuffer into slot 0 without drawing; mode 1 composites half of
 /// the captured backdrop over the current framebuffer (premultiplied source-over)
 struct Fade(u32);
@@ -624,7 +629,8 @@ impl Render for FadeRenderer {
         if *mode == 0 {
             return None;
         }
-        let (view, area) = cx.snapshot(0)?;
+        let snapshot = cx.recorded_snapshot(SnapshotSlot::new(0).unwrap())?;
+        let (view, area) = (snapshot.view, snapshot.area);
         if *mode == 1 {
             assert_eq!(area, PhysicalRect::new(0, 0, cx.size[0] as i32, cx.size[1] as i32));
         }
@@ -644,7 +650,9 @@ impl Render for FadeRenderer {
     fn render(&mut self, prepared: &[FadePrepared], cx: &mut RenderContext<'_>) {
         // the executed area must reflect captures that have run so far in this frame,
         // not the frame's final record-time validity
-        let executed = cx.snapshot(0).map(|(_, area)| area);
+        let executed = cx
+            .executed_snapshot(SnapshotSlot::new(0).unwrap())
+            .map(|snapshot| snapshot.area);
         let size = cx.size;
         let pass = cx.pass();
         pass.set_pipeline(&self.pipeline);
@@ -660,7 +668,7 @@ impl Render for FadeRenderer {
     }
 
     fn capture(&self, mode: &u32, bounds: PhysicalRect) -> Option<Capture> {
-        (*mode == 0).then_some(Capture { area: bounds, slot: 0 })
+        (*mode == 0).then(|| Capture::new(bounds, SnapshotSlot::new(0).unwrap()))
     }
 }
 
@@ -772,10 +780,7 @@ fn backdrop_blur_gpu_matches_triangular_kernel() {
     renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
     renderer.render(&target);
     let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
-    let pixel = |x: usize, y: usize| {
-        let start = y * row_bytes + x * 4;
-        <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
-    };
+    let pixel = |x: usize, y: usize| pixel_at(&bytes, row_bytes, x, y);
     // triangular kernel [1, 2, 3, 2, 1] / 9 across the black/white seam at x=64
     let near = |actual: u8, expected: i32| (i32::from(actual) - expected).abs() <= 3;
     assert!(near(pixel(63, 64)[0], 85), "got {:?}", pixel(63, 64));
@@ -790,13 +795,217 @@ fn backdrop_blur_gpu_matches_triangular_kernel() {
     renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
     renderer.render(&target);
     let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
-    let pixel = |x: usize, y: usize| {
-        let start = y * row_bytes + x * 4;
-        <[u8; 4]>::try_from(&bytes[start..start + 4]).unwrap()
-    };
-    let semi = pixel(64, 64);
+    let semi = pixel_at(&bytes, row_bytes, 64, 64);
     assert!(
         (125..=131).contains(&semi[0]) && semi[1] <= 3 && semi[2] <= 3 && (125..=131).contains(&semi[3]),
         "semi-transparent backdrop changed by blur: {semi:?}"
     );
+}
+
+#[test]
+fn backdrop_blur_gpu_vertical_axis_clip_coverage_and_scale() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let near = |actual: u8, expected: i32| (i32::from(actual) - expected).abs() <= 3;
+    let full = LogicalRect::new(0.0, 0.0, 128.0, 128.0);
+    let target = native_target(&device, 128, 128);
+
+    // horizontal seam: exercises the vertical pass, which the x-seam test cannot catch
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 128.0, 64.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(0.0, 64.0, 128.0, 64.0), &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 63)[0], 85),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 63)
+    );
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 64)[0], 170),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 64)
+    );
+    assert_eq!(pixel_at(&bytes, row_bytes, 64, 0), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 64, 127), [255, 255, 255, 255]);
+
+    // rounded clip over the seam: x 40..128, y 32..120, radius 44.
+    // (63, 37) has ~0.88 coverage: mix 0 with 85 -> ~75.
+    // (64, 36) has ~0.45 coverage: mix 255 with 170 -> ~217.
+    // (64, 32) lies outside the rounded corner: original white stays unchanged.
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), &mut renderer);
+    renderer.push_clip(LogicalRect::new(40.0, 32.0, 88.0, 88.0), BorderRadius::all(44.0));
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+    renderer.pop_clip();
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let left_mix = pixel_at(&bytes, row_bytes, 63, 37);
+    let right_mix = pixel_at(&bytes, row_bytes, 64, 36);
+    assert!(
+        left_mix[..3].iter().all(|&channel| near(channel, 75)),
+        "partial rounded-clip mix: {left_mix:?}"
+    );
+    assert!(
+        right_mix[..3].iter().all(|&channel| near(channel, 217)),
+        "partial rounded-clip mix: {right_mix:?}"
+    );
+    assert_eq!(
+        pixel_at(&bytes, row_bytes, 64, 32),
+        [255, 255, 255, 255],
+        "outside rounded corner must stay unchanged"
+    );
+
+    // replay scale 2 doubles the physical radius: logical 2 -> physical 4,
+    // kernel [1, 2, 3, 4, 5, 4, 3, 2, 1] / 25 across the physical seam at x=128
+    renderer.set_scale(2.0);
+    let target = native_target(&device, 256, 256);
+    let full = LogicalRect::new(0.0, 0.0, 128.0, 128.0);
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 127, 128)[0], 102),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 127, 128)
+    );
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 128, 128)[0], 153),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 128, 128)
+    );
+}
+
+#[test]
+fn backdrop_blur_gpu_compute_path_matches_triangular_kernel() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let near = |actual: u8, expected: i32| (i32::from(actual) - expected).abs() <= 3;
+    let full = LogicalRect::new(0.0, 0.0, 128.0, 128.0);
+    let target = native_target(&device, 128, 128);
+    // radius 20 uses the compute prefix-sum path: weights 21..1 over norm 21^2 = 441.
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(20.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 63, 64)[0], 121),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 63, 64)
+    );
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 64)[0], 134),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 64)
+    );
+
+    // vertical seam exercises the vertical compute passes
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 128.0, 64.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(0.0, 64.0, 128.0, 64.0), &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(20.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 63)[0], 121),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 63)
+    );
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 64)[0], 134),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 64)
+    );
+
+    // offset sub-rectangle exercises origin and clipped expanded bounds
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), &mut renderer);
+    let sub = LogicalRect::new(40.0, 40.0, 48.0, 48.0);
+    renderer.paint(sub, &blit_gui::blur::BackdropBlur::new(20.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 63, 64)[0], 121),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 63, 64)
+    );
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 64)[0], 134),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 64)
+    );
+    assert_eq!(pixel_at(&bytes, row_bytes, 39, 64), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 88, 64), [255, 255, 255, 255]);
+}
+
+#[test]
+fn gpu_effects_present_fallbacks_validate() {
+    let Some((device, _queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    // COPY_DST without COPY_SRC exercises the copy-present path;
+    // RENDER_ATTACHMENT alone exercises the shader present fallback.
+    for usage in [
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    ] {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("blit gpu present path test target"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let full = LogicalRect::new(0.0, 0.0, 128.0, 128.0);
+        Rectangle::new()
+            .background(Color::rgb(0, 0, 0))
+            .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), &mut renderer);
+        Rectangle::new()
+            .background(Color::WHITE)
+            .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), &mut renderer);
+        renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer.render(&target);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "present fallback validation error: {error:?}");
+    }
 }

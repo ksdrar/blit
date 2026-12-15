@@ -62,6 +62,10 @@ fn rounded_coverage(position: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f
     if any(rect.zw <= vec2(0.0)) {
         return 0.0;
     }
+    if all(radii == vec4(0.0)) {
+        let edge = max(rect.xy - position, position - (rect.xy + rect.zw));
+        return clamp(0.5 - max(edge.x, edge.y), 0.0, 1.0);
+    }
     return clamp(0.5 - rounded_distance(position, rect, radii), 0.0, 1.0);
 }
 

@@ -29,11 +29,13 @@ use bytemuck::Zeroable;
 use pipeline::{
     Batch, Clip, DRAW_TEXT, Effects, Frame, GlyphInstance, GradientStop, INITIAL_CLIPS, INITIAL_DRAWS, INITIAL_GLYPHS,
     INITIAL_INSTANCES, INITIAL_MESH_DATA, INITIAL_STOPS, INSET_SHADOW, Instance, MeshData, OUTSET_SHADOW, Pipeline,
-    Snapshot, StoredImage, data_bind_group, grow_buffer, image_axis, image_flag, physical_radii, physical_rect,
-    premultiplied, push_draw,
+    Snapshot, StoredImage, data_bind_group, grow_buffer, image_axis, image_bind_group, image_flag, physical_radii,
+    physical_rect, premultiplied, push_draw,
 };
 use render::Replay;
-pub use render::{Capture, DrawContext, MAX_SNAPSHOTS, PrepareContext, Render, RenderContext};
+pub use render::{
+    Capture, DrawContext, MAX_SNAPSHOTS, PrepareContext, Render, RenderContext, SnapshotRef, SnapshotSlot,
+};
 
 /// shared frame transform and rounded clip coverage for custom shaders
 pub const SHADER: &str = include_str!("clip.wgsl");
@@ -53,6 +55,8 @@ pub struct Renderer {
     image_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
+    image_bind_group_layout: wgpu::BindGroupLayout,
+    image_samplers: [wgpu::Sampler; 4],
     bind_group: wgpu::BindGroup,
     frame_buffer: wgpu::Buffer,
     frame_size: [u32; 2],
@@ -67,7 +71,14 @@ pub struct Renderer {
     draws: Vec<u32>,
     mesh_data: Vec<MeshData>,
     clips: Vec<Clip>,
+    clip_bounds: Vec<Option<PhysicalRect>>,
     stops: Vec<GradientStop>,
+    uploaded_instances: Vec<Instance>,
+    uploaded_glyphs: Vec<GlyphInstance>,
+    uploaded_draws: Vec<u32>,
+    uploaded_mesh: Vec<MeshData>,
+    uploaded_clips: Vec<Clip>,
+    uploaded_stops: Vec<GradientStop>,
     batches: Vec<Batch>,
     images: Arena<StoredImage>,
     empty_image: ImageHandle,
@@ -84,6 +95,7 @@ pub struct Renderer {
     renderers: Vec<render::ErasedRenderer>,
     calls: Vec<render::Call>,
     effects: Option<Effects>,
+    uses_effects: bool,
     snapshots: Vec<Option<Snapshot>>,
     timestamps: Option<timestamp::Timestamps>,
 }
@@ -106,6 +118,24 @@ impl blit_gui::Context for Renderer {
     fn text(&mut self) -> &mut dyn TextSystem {
         &mut *self.text
     }
+}
+
+fn upload_if_changed<T: bytemuck::Pod>(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    offset: u64,
+    items: &[T],
+    uploaded: &mut Vec<T>,
+) {
+    let bytes = bytemuck::cast_slice(items);
+    if uploaded.len() == items.len() && bytemuck::cast_slice::<T, u8>(uploaded) == bytes {
+        return;
+    }
+    if !bytes.is_empty() {
+        queue.write_buffer(buffer, offset, bytes);
+    }
+    uploaded.clear();
+    uploaded.extend_from_slice(items);
 }
 
 impl Renderer {
@@ -168,6 +198,65 @@ impl Renderer {
                 count: None,
             }],
         });
+        let image_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit gpu image"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_samplers = std::array::from_fn(|index| {
+            let wrap_x = index & 1 != 0;
+            let wrap_y = index & 2 != 0;
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("blit gpu image sampler"),
+                address_mode_u: if wrap_x {
+                    wgpu::AddressMode::Repeat
+                } else {
+                    wgpu::AddressMode::ClampToEdge
+                },
+                address_mode_v: if wrap_y {
+                    wgpu::AddressMode::Repeat
+                } else {
+                    wgpu::AddressMode::ClampToEdge
+                },
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blit gpu pipeline"),
             bind_group_layouts: &[Some(&bind_group_layout)],
@@ -176,6 +265,11 @@ impl Renderer {
         let texture_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blit gpu texture pipeline"),
             bind_group_layouts: &[Some(&bind_group_layout), Some(&texture_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let image_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit gpu image pipeline"),
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&image_bind_group_layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -237,14 +331,7 @@ impl Renderer {
             "content",
             blend,
         );
-        let image_pipeline = pipeline(
-            "blit gpu images",
-            &texture_pipeline_layout,
-            "vertex",
-            &[],
-            "image",
-            blend,
-        );
+        let image_pipeline = pipeline("blit gpu images", &image_pipeline_layout, "vertex", &[], "image", blend);
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blit gpu frame"),
             size: size_of::<Frame>() as u64,
@@ -323,10 +410,11 @@ impl Renderer {
                 resource: wgpu::BindingResource::TextureView(&empty_view),
             }],
         });
+        let empty_image_group = image_bind_group(&device, &image_bind_group_layout, &empty_view, &image_samplers);
         let mut images = Arena::new();
         let empty = images.insert_with(|id| StoredImage {
             handle: ImageHandle::new(id.into(), blit::Size::new(1, 1)),
-            bind_group: empty_texture.clone(),
+            filter_bind_group: empty_image_group,
             mask_color: Some(Color::TRANSPARENT),
             texture_origin: [0, 0],
         });
@@ -348,6 +436,8 @@ impl Renderer {
             image_pipeline,
             bind_group_layout,
             texture_bind_group_layout,
+            image_bind_group_layout,
+            image_samplers,
             bind_group,
             frame_buffer,
             frame_size: [0, 0],
@@ -362,7 +452,14 @@ impl Renderer {
             draws: Vec::new(),
             mesh_data: Vec::new(),
             clips: Vec::new(),
+            clip_bounds: Vec::new(),
             stops: Vec::new(),
+            uploaded_instances: Vec::new(),
+            uploaded_glyphs: Vec::new(),
+            uploaded_draws: Vec::new(),
+            uploaded_mesh: Vec::new(),
+            uploaded_clips: Vec::new(),
+            uploaded_stops: Vec::new(),
             batches: Vec::new(),
             images,
             empty_image,
@@ -379,6 +476,7 @@ impl Renderer {
             renderers: Vec::new(),
             calls: Vec::new(),
             effects: None,
+            uses_effects: false,
             snapshots: Vec::new(),
             timestamps,
         }
@@ -490,17 +588,10 @@ impl Renderer {
             copy_size,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blit gpu image"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            }],
-        });
+        let bind_group = image_bind_group(&self.device, &self.image_bind_group_layout, &view, &self.image_samplers);
         let id = self.images.insert_with(|id| StoredImage {
             handle: ImageHandle::new(id.into(), data.size),
-            bind_group,
+            filter_bind_group: bind_group,
             mask_color,
             texture_origin: [data.texture_rect.x, data.texture_rect.y],
         });
@@ -538,21 +629,8 @@ impl Renderer {
             self.clips.clear();
             self.stops.clear();
             self.batches.clear();
-            for snapshot in self.snapshots.iter_mut().flatten() {
-                snapshot.valid_area = None;
-            }
             self.clips.push(Clip::zeroed());
             self.glyphs.begin_frame();
-
-            let scale = self.scale;
-            for node in display_list.clips() {
-                let area = node.area.to_physical(Scale2::uniform(scale));
-                self.clips.push(Clip {
-                    rect: physical_rect(area),
-                    radii: physical_radii(node.radius, scale, area.width, area.height),
-                    data: [node.parent, 0, 0, 0],
-                });
-            }
 
             let screen = PhysicalRect {
                 x: 0,
@@ -560,16 +638,31 @@ impl Renderer {
                 width: width.min(i32::MAX as u32) as i32,
                 height: height.min(i32::MAX as u32) as i32,
             };
+            let scale = self.scale;
+            self.clip_bounds.clear();
+            for node in display_list.clips() {
+                let area = node.area.to_physical(Scale2::uniform(scale));
+                let parent = if node.parent == 0 {
+                    Some(screen)
+                } else {
+                    self.clip_bounds.get(node.parent as usize - 1).copied().flatten()
+                };
+                self.clip_bounds
+                    .push(parent.and_then(|parent| area.intersection(parent)));
+                self.clips.push(Clip {
+                    rect: physical_rect(area),
+                    radii: physical_radii(node.radius, scale, area.width, area.height),
+                    data: [node.parent, 0, 0, 0],
+                });
+            }
             for (index, command) in display_list.commands().iter().enumerate() {
-                let mut bounds = command.bounds.intersection(screen);
-                let mut clip = command.clip;
-                while let Some(visible) = bounds
-                    && clip != 0
-                {
-                    let node = &display_list.clips()[clip as usize - 1];
-                    bounds = visible.intersection(node.area.to_physical(Scale2::uniform(scale)));
-                    clip = node.parent;
-                }
+                let bounds = command.bounds.intersection(screen).and_then(|bounds| {
+                    if command.clip == 0 {
+                        Some(bounds)
+                    } else {
+                        self.clip_bounds[command.clip as usize - 1].and_then(|clip| bounds.intersection(clip))
+                    }
+                });
                 if let Some(bounds) = bounds {
                     let mut draw = DrawContext {
                         scale,
@@ -621,6 +714,12 @@ impl Renderer {
                     &self.glyph_buffer,
                     &self.mesh_buffer,
                 );
+                self.uploaded_instances.clear();
+                self.uploaded_glyphs.clear();
+                self.uploaded_draws.clear();
+                self.uploaded_mesh.clear();
+                self.uploaded_clips.clear();
+                self.uploaded_stops.clear();
             }
 
             let frame_size = [width, height];
@@ -634,45 +733,60 @@ impl Renderer {
                 );
                 self.frame_size = frame_size;
             }
-            if !self.instances.is_empty() {
-                self.queue
-                    .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&self.instances));
-            }
-            if !self.glyph_instances.is_empty() {
-                self.queue
-                    .write_buffer(&self.glyph_buffer, 0, bytemuck::cast_slice(&self.glyph_instances));
-            }
-            if !self.draws.is_empty() {
-                self.queue
-                    .write_buffer(&self.draw_buffer, 0, bytemuck::cast_slice(&self.draws));
-            }
-            if !self.mesh_data.is_empty() {
-                self.queue
-                    .write_buffer(&self.mesh_buffer, 0, bytemuck::cast_slice(&self.mesh_data));
-            }
-            if self.clips.len() > 1 {
-                self.queue.write_buffer(
-                    &self.clip_buffer,
-                    size_of::<Clip>() as u64,
-                    bytemuck::cast_slice(&self.clips[1..]),
-                );
-            }
-            if !self.stops.is_empty() {
-                self.queue
-                    .write_buffer(&self.stop_buffer, 0, bytemuck::cast_slice(&self.stops));
-            }
+            upload_if_changed(
+                &self.queue,
+                &self.instance_buffer,
+                0,
+                &self.instances,
+                &mut self.uploaded_instances,
+            );
+            upload_if_changed(
+                &self.queue,
+                &self.glyph_buffer,
+                0,
+                &self.glyph_instances,
+                &mut self.uploaded_glyphs,
+            );
+            upload_if_changed(&self.queue, &self.draw_buffer, 0, &self.draws, &mut self.uploaded_draws);
+            upload_if_changed(
+                &self.queue,
+                &self.mesh_buffer,
+                0,
+                &self.mesh_data,
+                &mut self.uploaded_mesh,
+            );
+            upload_if_changed(
+                &self.queue,
+                &self.clip_buffer,
+                size_of::<Clip>() as u64,
+                &self.clips[1..],
+                &mut self.uploaded_clips,
+            );
+            upload_if_changed(&self.queue, &self.stop_buffer, 0, &self.stops, &mut self.uploaded_stops);
 
-            let effects = self.calls.iter().any(|call| call.reads.is_some())
-                || self.batches.iter().any(|batch| matches!(batch, Batch::Capture { .. }));
+            let effects = self.uses_effects;
             if effects {
                 self.effects(frame_size);
             }
-            let output = target.create_view(&wgpu::TextureViewDescriptor::default());
             let effect = effects.then(|| self.effects.as_ref().unwrap());
-            let view = effect.map_or(&output, |effect| &effect.view);
+            let direct_target = effect.is_some() && target.usage().contains(wgpu::TextureUsages::COPY_SRC);
+            let copy_present =
+                effect.is_some() && !direct_target && target.usage().contains(wgpu::TextureUsages::COPY_DST);
+            let output = (effect.is_none() || direct_target || !copy_present)
+                .then(|| target.create_view(&wgpu::TextureViewDescriptor::default()));
+            let view = match effect {
+                Some(effect) if !direct_target => &effect.view,
+                _ => output.as_ref().unwrap(),
+            };
+            let framebuffer = if direct_target {
+                target
+            } else {
+                effect.map_or(target, |effect| &effect.target)
+            };
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("blit gpu frame"),
             });
+            self.glyphs.flush_uploads(&self.device, &self.queue, &mut encoder);
             let mut active_timestamps = frame.and_then(|frame| self.timestamps.as_ref()?.acquire(frame));
             let timestamp_writes = active_timestamps.as_mut().and_then(timestamp::ActivePass::next);
             let pass = encoder
@@ -701,22 +815,18 @@ impl Renderer {
                 binding: &self.bind_group,
                 timestamps: active_timestamps,
                 snapshots: &self.snapshots,
-                executed: vec![None; self.snapshots.len()],
+                executed: [None; MAX_SNAPSHOTS as usize],
             };
             for batches in self
                 .batches
                 .chunk_by(|left, right| matches!((left, right), (Batch::Draw { .. }, Batch::Draw { .. })))
             {
                 if let [Batch::Capture { slot, area }] = batches {
-                    if context.executed.len() <= *slot as usize {
-                        context.executed.resize(*slot as usize + 1, None);
-                    }
-                    context.executed[*slot as usize] = Some(*area);
-                    let effect = effect.unwrap();
-                    let texture = &self.snapshots[*slot as usize].as_ref().unwrap().texture;
+                    context.executed[slot.get() as usize] = Some(*area);
+                    let texture = &self.snapshots[slot.get() as usize].as_ref().unwrap().texture;
                     context.encoder().copy_texture_to_texture(
                         wgpu::TexelCopyTextureInfo {
-                            texture: &effect.target,
+                            texture: framebuffer,
                             mip_level: 0,
                             origin: wgpu::Origin3d {
                                 x: area.x as u32,
@@ -753,7 +863,7 @@ impl Renderer {
                             };
                             context.encoder().copy_texture_to_texture(
                                 wgpu::TexelCopyTextureInfo {
-                                    texture: &effect.target,
+                                    texture: framebuffer,
                                     mip_level: 0,
                                     origin,
                                     aspect: wgpu::TextureAspect::All,
@@ -795,7 +905,11 @@ impl Renderer {
                                 }
                                 Pipeline::Image(image) => {
                                     pass.set_pipeline(&self.image_pipeline);
-                                    pass.set_bind_group(1, &self.images.get(image.into()).unwrap().bind_group, &[]);
+                                    pass.set_bind_group(
+                                        1,
+                                        &self.images.get(image.into()).unwrap().filter_bind_group,
+                                        &[],
+                                    );
                                 }
                             }
                             pass.draw(0..4, start..end);
@@ -803,26 +917,50 @@ impl Renderer {
                     }
                 }
             }
-            if let Some(effect) = effect {
+            if let Some(effect) = effect
+                && !direct_target
+            {
                 context.pass = None;
-                let timestamp_writes = context.timestamps.as_mut().and_then(timestamp::ActivePass::next);
-                let mut pass = context.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("blit gpu present"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &output,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(self.clear_color),
-                            store: wgpu::StoreOp::Store,
+                if copy_present {
+                    context.encoder().copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &effect.target,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
                         },
-                    })],
-                    timestamp_writes,
-                    ..Default::default()
-                });
-                pass.set_pipeline(&effect.pipeline);
-                pass.set_bind_group(0, &effect.binding, &[]);
-                pass.draw(0..4, 0..1);
+                        wgpu::TexelCopyTextureInfo {
+                            texture: target,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: frame_size[0],
+                            height: frame_size[1],
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                } else {
+                    let timestamp_writes = context.timestamps.as_mut().and_then(timestamp::ActivePass::next);
+                    let mut pass = context.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("blit gpu present"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: output.as_ref().unwrap(),
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        timestamp_writes,
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&effect.pipeline);
+                    pass.set_bind_group(0, &effect.binding, &[]);
+                    pass.draw(0..4, 0..1);
+                }
             }
             context.pass = None;
             let timing = context.timestamps.take();
@@ -859,11 +997,15 @@ impl Renderer {
         for snapshot in self.snapshots.iter_mut().flatten() {
             snapshot.valid_area = None;
         }
+        self.uses_effects = false;
         self.paint_clip = 0;
         self.paint_clips.clear();
         self.scratch.reset();
+        self.glyphs.discard_uploads();
         self.text.finish_frame();
-        self.images.retain(|image| !image.handle.is_uniquely_owned());
+        if self.images.len() > 1 {
+            self.images.retain(|image| !image.handle.is_uniquely_owned());
+        }
     }
 }
 
