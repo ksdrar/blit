@@ -101,10 +101,13 @@ impl<A: LayerApp> Inner<A> {
                 repeat,
             }));
         }
+        let non_text = if cfg!(target_os = "macos") {
+            Modifiers::CONTROL | Modifiers::SUPER
+        } else {
+            Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER
+        };
         if pressed
-            && !modifiers.control()
-            && !modifiers.alt()
-            && !modifiers.super_key()
+            && !modifiers.intersects(non_text)
             && let Some(text) = &event.utf8
             && !text.chars().any(char::is_control)
         {

@@ -276,7 +276,7 @@ impl<A: Application> Core<A> {
     }
 
     pub(crate) fn handle_scale_shortcut(&mut self, key: &Key, modifiers: Modifiers, pressed: bool) {
-        if !pressed || !modifiers.control() {
+        if !pressed || !modifiers.contains(Modifiers::CONTROL) {
             return;
         }
         let scale = match key {

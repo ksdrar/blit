@@ -25,6 +25,7 @@ fn main() {
         make_context: |_output: &LayerOutput, _, _| {
             let config = wgpu::Config {
                 clear_color: Color::TRANSPARENT,
+                ..Default::default()
             };
             let graphics = wgpu::Backend::new_pending(text_backend(), config).alpha(AlphaPreference::PreMultiplied);
             (App::default(), DesktopContext::new_detached(graphics))

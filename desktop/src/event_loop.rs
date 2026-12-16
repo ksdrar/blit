@@ -409,10 +409,13 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
                         repeat: event.repeat,
                     }));
                 }
+                let non_text = if cfg!(target_os = "macos") {
+                    Modifiers::CONTROL | Modifiers::SUPER
+                } else {
+                    Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER
+                };
                 if event.state == ElementState::Pressed
-                    && !self.core.modifiers().control()
-                    && (cfg!(target_os = "macos") || !self.core.modifiers().alt())
-                    && !self.core.modifiers().super_key()
+                    && !self.core.modifiers().intersects(non_text)
                     && let Some(text) = event.text
                     && !text.chars().any(char::is_control)
                 {

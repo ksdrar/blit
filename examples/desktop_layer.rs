@@ -14,6 +14,7 @@ use common::{App, DesktopContext, text_backend};
 fn main() {
     let config = wgpu::Config {
         clear_color: Color::TRANSPARENT,
+        ..Default::default()
     };
     let graphics = wgpu::Backend::new_pending(text_backend(), config).alpha(AlphaPreference::PreMultiplied);
     run_layer::<App, _, _>(LayerConfig {

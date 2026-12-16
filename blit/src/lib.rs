@@ -112,7 +112,7 @@
 extern crate alloc;
 
 pub use self::{
-    animation::{Animation, AnimationOptions, Easing, Loop, Motion, MotionProps, Spring, Tween},
+    animation::{Animated, Animation, Easing, Motion, MotionProps, Spring, Tween},
     frame_store::{FrameSlice, FrameSliceBuilder, FrameStore, FrameStoreMut, HasFrameStore},
     geometry::{
         Constraints, Corners, LogicalPoint, LogicalRect, LogicalSize, PhysicalPoint, PhysicalRect, PhysicalSize, Point,
@@ -147,18 +147,10 @@ pub mod input;
 pub mod internal;
 
 use alloc::vec::Vec;
-use core::{
-    any::TypeId,
-    cell::UnsafeCell,
-    marker::PhantomData,
-    num::NonZeroU32,
-    ops::{BitOr, BitOrAssign},
-    panic::Location,
-    time::Duration,
-};
+use core::{any::TypeId, cell::UnsafeCell, marker::PhantomData, num::NonZeroU32, panic::Location, time::Duration};
 
 use self::{
-    animation::{MotionState, Playback},
+    animation::{MotionState, animate_target},
     arena::{BumpArena, BumpId},
     input::{Input, KeyInput, MouseButton, ScrollPhase, TouchPhase},
     interact::InteractionState,
@@ -284,7 +276,7 @@ pub struct Tree<C: Context> {
     //
     slots: Slots,
     interaction: InteractionState<C::Scalar>,
-    animations: CallTable<Playback>,
+    animations: CallTable<Animator<f32, 1>>,
     // the scopes made by call sites, sorted by call
     scopes: Vec<CallScope>,
     motions: Vec<MotionState<C::Scalar>>,
@@ -378,9 +370,8 @@ impl<C: Context> Tree<C> {
         let settling = match input {
             Input::None => {
                 core::mem::take(&mut self.settle)
-                    && !self.has_pending_redraw()
                     && self.screen.size() == info.size
-                    && self.next_timer_deadline().is_none_or(|deadline| deadline > time)
+                    && self.next_wake().is_none_or(|wake| wake > time)
             }
             _ => false,
         };
@@ -508,17 +499,38 @@ impl<C: Context> Tree<C> {
         self.bump = bump;
     }
 
+    /// when the next frame is due, which is the last build's time while one is pending
+    pub fn next_wake(&self) -> Option<Duration> {
+        if self.frame_requested || self.settle {
+            return Some(self.time);
+        }
+        let now = self.time.as_nanos() as u64;
+        self.animations
+            .values()
+            .filter_map(Animator::start_time)
+            .chain(self.motions.iter().filter_map(|state| state.animator.start_time()))
+            .chain(self.timers.values().filter_map(|timer| timer.next_wake(now)))
+            // a moving curve started in the past and needs a frame now
+            .map(|wake| Duration::from_nanos(wake.max(now)))
+            .chain(self.interaction.deadline)
+            .min()
+    }
+
+    /// whether a frame is requested or an animation or motion still needs frames, ignoring timers
     pub fn has_pending_redraw(&self) -> bool {
         self.frame_requested
             || self.settle
-            || self.animations.values().any(Playback::is_active)
+            || self.animations.values().any(Animator::is_active)
             || self.motions.iter().any(MotionState::is_active)
     }
 
+    /// when the next timer or interaction deadline is due
     pub fn next_timer_deadline(&self) -> Option<Duration> {
+        let now = self.time.as_nanos() as u64;
         self.timers
             .values()
-            .filter_map(TimerState::deadline)
+            .filter_map(|timer| timer.next_wake(now))
+            .map(Duration::from_nanos)
             .chain(self.interaction.deadline)
             .min()
     }

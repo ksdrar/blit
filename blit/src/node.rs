@@ -367,10 +367,11 @@ pub struct Cursor {
     pub next: u32,
 }
 
-/// children built from one call site under an open node
+/// entry on the open node site stack
 #[derive(Clone, Copy)]
 pub struct Site {
-    pub location: &'static Location<'static>,
+    /// is `None` for a parent taken over by `Container::into_child`, with its node index in `ordinal`
+    pub location: Option<&'static Location<'static>>,
     /// the ordinal of its latest child
     pub ordinal: u32,
     /// whether its next child may still be among the previous children
@@ -547,7 +548,7 @@ impl<T> CallTable<T> {
                 Err(_) => {
                     for existing in &entries[self.sorted..] {
                         if existing.call.owner == call.owner
-                            && existing.call.location == call.location
+                            && same_place(existing.call.location, call.location)
                             && existing.call.repeat >= call.repeat
                         {
                             call.repeat = existing.call.repeat + 1;
