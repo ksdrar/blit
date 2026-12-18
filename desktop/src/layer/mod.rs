@@ -430,7 +430,7 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     /// connects to the compositor and creates the layer surface
     pub fn new<F, S>(config: LayerConfig<F, S>) -> Result<Self, RunError>
     where
-        F: FnOnce(EventLoopProxy<A::Input>, TaskScope<A>) -> (A, A::Context) + 'static,
+        F: FnOnce(EventLoopProxy<A::Input>, TaskScope<A::Context, A>) -> (A, A::Context) + 'static,
         S: FnMut(&LayerOutput) -> LayerSettingsOverrides + 'static,
     {
         if !matches!(config.output, OutputSelector::Default | OutputSelector::Name(_)) {
@@ -453,7 +453,7 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
     /// creates one layer surface per selected output
     pub fn new_multi<F, S>(config: LayerMultiConfig<F, S>) -> Result<Self, RunError>
     where
-        F: FnMut(&LayerOutput, EventLoopProxy<A::Input>, TaskScope<A>) -> (A, A::Context) + 'static,
+        F: FnMut(&LayerOutput, EventLoopProxy<A::Input>, TaskScope<A::Context, A>) -> (A, A::Context) + 'static,
         S: FnMut(&LayerOutput) -> LayerSettingsOverrides + 'static,
     {
         if !matches!(config.output, OutputSelector::Names(_) | OutputSelector::All) {
@@ -489,7 +489,7 @@ impl<A: Application<Graphics = crate::wgpu::Backend>> LayerSession<A> {
 pub fn run_layer<A, F, S>(config: LayerConfig<F, S>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
-    F: FnOnce(EventLoopProxy<A::Input>, TaskScope<A>) -> (A, A::Context) + 'static,
+    F: FnOnce(EventLoopProxy<A::Input>, TaskScope<A::Context, A>) -> (A, A::Context) + 'static,
     S: FnMut(&LayerOutput) -> LayerSettingsOverrides + 'static,
 {
     let mut session = LayerSession::<A>::new(config)?;
@@ -507,7 +507,7 @@ where
 pub fn run_layer_multi<A, F, S>(config: LayerMultiConfig<F, S>) -> Result<(), RunError>
 where
     A: Application<Graphics = crate::wgpu::Backend>,
-    F: FnMut(&LayerOutput, EventLoopProxy<A::Input>, TaskScope<A>) -> (A, A::Context) + 'static,
+    F: FnMut(&LayerOutput, EventLoopProxy<A::Input>, TaskScope<A::Context, A>) -> (A, A::Context) + 'static,
     S: FnMut(&LayerOutput) -> LayerSettingsOverrides + 'static,
 {
     let mut session = LayerSession::<A>::new_multi(config)?;

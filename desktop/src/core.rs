@@ -27,7 +27,7 @@ pub(crate) const UNPRESENTED_BUILD_GRACE: Duration = Duration::from_millis(100);
 /// the frame driver shared by the winit window driver and the layer driver
 pub(crate) struct Core<A: Application> {
     app: A,
-    executor: LocalExecutor<A>,
+    executor: LocalExecutor<A::Context, A>,
     // drop the host before the context so GPU resources outlive the surface host
     host: Arc<dyn SurfaceHost>,
     context: A::Context,
@@ -76,7 +76,7 @@ pub(crate) enum Wake {
 pub(crate) struct Parked<A: Application> {
     pub app: A,
     pub context: A::Context,
-    pub executor: LocalExecutor<A>,
+    pub executor: LocalExecutor<A::Context, A>,
 }
 
 #[cfg(all(feature = "layer-shell", target_os = "linux"))]
@@ -103,7 +103,7 @@ impl<A: Application> Core<A> {
         host: Arc<dyn SurfaceHost>,
         app: A,
         mut context: A::Context,
-        executor: LocalExecutor<A>,
+        executor: LocalExecutor<A::Context, A>,
         input: EventLoopProxy<A::Input>,
     ) -> Result<Self, RunError> {
         let size = host.physical_size();
@@ -358,7 +358,7 @@ impl<A: Application> Core<A> {
                 self.app.input(input);
                 true
             }
-            Event::TasksReady => self.executor.run_ready(&mut self.app),
+            Event::TasksReady => self.executor.run_ready(&mut self.context, &mut self.app),
             Event::Paste(text) => {
                 self.context.as_mut().pending_paste = Some(text);
                 true

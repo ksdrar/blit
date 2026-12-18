@@ -114,11 +114,12 @@ impl<A: LayerApp> Window<A> {
 /// context once (output_settings may still re-run), multi creates one per output
 pub(super) enum ContextSource<A: LayerApp> {
     Single {
-        make_context: Option<Box<dyn FnOnce(EventLoopProxy<A::Input>, TaskScope<A>) -> (A, A::Context)>>,
+        make_context: Option<Box<dyn FnOnce(EventLoopProxy<A::Input>, TaskScope<A::Context, A>) -> (A, A::Context)>>,
         output_settings: Box<dyn FnMut(&LayerOutput) -> LayerSettingsOverrides>,
     },
     Multi {
-        make_context: Box<dyn FnMut(&LayerOutput, EventLoopProxy<A::Input>, TaskScope<A>) -> (A, A::Context)>,
+        make_context:
+            Box<dyn FnMut(&LayerOutput, EventLoopProxy<A::Input>, TaskScope<A::Context, A>) -> (A, A::Context)>,
         output_settings: Box<dyn FnMut(&LayerOutput) -> LayerSettingsOverrides>,
     },
 }
