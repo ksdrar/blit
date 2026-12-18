@@ -60,6 +60,44 @@ fn keyboard_input_bubbles_until_claimed() {
     assert_eq!(next(Input::MouseLeave), None);
 }
 
+#[test]
+fn modifier_changes_reach_ui_but_not_keyboard() {
+    #[derive(Clone, Copy)]
+    struct ModifierInput;
+
+    impl Interact<TestContext> for ModifierInput {
+        type State = ();
+        type Response = bool;
+
+        fn update(&self, _: &mut (), cx: &mut InteractCx<'_, f32>) -> bool {
+            let keyboard = cx.keyboard();
+            if keyboard.is_some() {
+                cx.claim_keyboard();
+            }
+            keyboard.is_some()
+        }
+    }
+
+    let (mut tree, mut context) = tree(Size::uniform(200.0));
+    let observed = Cell::new(false);
+    let build = |ui: Ui<'_>| {
+        observed.set(matches!(ui.input(), Input::ModifiersChanged(Modifiers::CONTROL)));
+        let mut root = ui.layout(Overlay);
+        let mut child = root.child().ui();
+        child.interact(ModifierInput)
+    };
+    assert!(!render(&mut tree, &mut context, build));
+    assert!(!observed.get());
+    assert!(!render_inputs(
+        &mut tree,
+        &mut context,
+        Duration::ZERO,
+        [Input::ModifiersChanged(Modifiers::CONTROL)],
+        build,
+    ));
+    assert!(observed.get());
+}
+
 /// whether the pointer is over this widget
 #[derive(Clone, Copy)]
 struct Hover;

@@ -244,7 +244,12 @@ impl<A: Application> Core<A> {
     }
 
     pub(crate) fn set_modifiers(&mut self, modifiers: Modifiers) {
+        if self.modifiers == modifiers {
+            return;
+        }
         self.modifiers = modifiers;
+        self.push_input(Input::ModifiersChanged(modifiers));
+        self.redraw_requested();
     }
 
     pub(crate) fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), RunError> {
@@ -336,6 +341,8 @@ impl<A: Application> Core<A> {
     }
 
     pub(crate) fn cancel_inputs(&mut self) {
+        // Input::Cancel implies modifiers are cleared: do not emit ModifiersChanged(NONE),
+        // which would be indistinguishable from a physical modifier release
         self.modifiers = Modifiers::NONE;
         if !matches!(self.inputs.last(), Some(Input::Cancel)) {
             self.inputs.push(Input::Cancel);

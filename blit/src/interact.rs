@@ -533,7 +533,7 @@ impl<T: Scalar> InteractionState<T> {
                     });
                 }
             }
-            Input::None | Input::Text(_) | Input::Key(_) => {}
+            Input::None | Input::Text(_) | Input::Key(_) | Input::ModifiersChanged(_) => {}
         }
         let hover = self
             .mouse_position

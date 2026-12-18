@@ -27,7 +27,10 @@ pub enum Input<T> {
         position: Point<T>,
         phase: TouchPhase,
     },
-    /// cancels all mouse and touch sequences
+    /// cancels all mouse and touch sequences and clears the stored modifier state
+    ///
+    /// backends emit this on focus loss or occlusion instead of ModifiersChanged(NONE);
+    /// apps tracking modifier-driven state should treat Cancel as clearing modifiers
     Cancel,
     Scroll {
         position: Point<T>,
@@ -38,6 +41,13 @@ pub enum Input<T> {
     },
     Text(String),
     Key(KeyInput),
+    /// the effective keyboard modifier set changed
+    ///
+    /// emitted once per actual change through normal input frames; modifier-only keys do
+    /// not emit Key or Text. this event is observable through Ui::input/InteractCx::input
+    /// and is not forwarded or claimable through KeyboardEvent. KeyInput::modifiers still
+    /// reports the current modifier set at key-event time
+    ModifiersChanged(Modifiers),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
