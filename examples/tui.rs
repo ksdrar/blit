@@ -362,7 +362,7 @@ impl Modal {
         }
         let scope = root.scope();
         let backdrop = root.resolve(scope, 0);
-        if self.open && root.node(backdrop).interact(interact::press()).clicked {
+        if self.open && root.node(backdrop).interact(interact::press().cursor(None)).clicked {
             self.open = false;
         }
         if !self.open {
@@ -396,7 +396,7 @@ impl Modal {
             .layout(flex::column().gap(1))
             .pad(1);
         panel.parent(blit::Id::ROOT).z_index(1);
-        panel.interact(interact::press());
+        panel.interact(interact::press().cursor(None));
         panel.insert(
             Block::new()
                 .background(colors::SURFACE)

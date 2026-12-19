@@ -98,6 +98,40 @@ fn modifier_changes_reach_ui_but_not_keyboard() {
     assert!(observed.get());
 }
 
+#[test]
+fn cursor_requests_reach_the_tree_and_reset() {
+    use blit::input::CursorIcon;
+
+    let (mut tree, mut context) = tree(Size::uniform(200.0));
+    let build = |ui: Ui<'_>| {
+        let mut root = ui.layout(Overlay);
+        root.child().ui().cursor(CursorIcon::Text);
+    };
+    render(&mut tree, &mut context, build);
+    assert_eq!(tree.cursor(), CursorIcon::Text);
+    render(&mut tree, &mut context, |ui: Ui<'_>| {
+        let _ = ui;
+    });
+    assert_eq!(tree.cursor(), CursorIcon::Default);
+
+    // a NodeRef request resolves even though its target is built later in the same build
+    let key = 7u8;
+    let build = |mut ui: Ui<'_>| {
+        let scope = ui.scope();
+        let target = ui.resolve(scope, key);
+        ui.node(target).cursor(CursorIcon::Help);
+        let mut root = ui.layout(Overlay);
+        root.child().key(scope, key).ui();
+    };
+    render(&mut tree, &mut context, build);
+    assert_eq!(tree.cursor(), CursorIcon::Help);
+    // a target no longer built drops its request
+    render(&mut tree, &mut context, |ui: Ui<'_>| {
+        let _ = ui;
+    });
+    assert_eq!(tree.cursor(), CursorIcon::Default);
+}
+
 /// whether the pointer is over this widget
 #[derive(Clone, Copy)]
 struct Hover;

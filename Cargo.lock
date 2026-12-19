@@ -235,6 +235,7 @@ dependencies = [
 name = "blit-ui"
 version = "0.1.0"
 dependencies = [
+ "cursor-icon",
  "divan",
 ]
 

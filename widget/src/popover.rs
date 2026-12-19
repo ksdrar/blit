@@ -62,7 +62,7 @@ impl<T: Scalar> Popover<'_, T> {
             let backdrop_id = ui.resolve(scope, BACKDROP);
             let backdrop = {
                 let mut part = ui.node(backdrop_id);
-                let backdrop = part.interact(interact::press());
+                let backdrop = part.interact(interact::press().cursor(None));
                 part.interact(BlockInput);
                 backdrop
             };

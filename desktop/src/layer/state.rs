@@ -167,6 +167,8 @@ pub(crate) struct Inner<A: LayerApp> {
     keyboard: Option<WlKeyboard>,
     touch: Option<WlTouch>,
     pub(super) pointer_slot: Option<usize>,
+    // last cursor icon applied to the pointer, so unchanged requests cost nothing
+    pub(super) cursor: Option<blit::input::CursorIcon>,
 
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -297,6 +299,7 @@ impl<A: LayerApp> State<A> {
             keyboard: None,
             touch: None,
             pointer_slot: None,
+            cursor: None,
             registry_state: RegistryState::new(&globals),
             seat_state,
             output_state,
@@ -738,6 +741,9 @@ impl<A: LayerApp> Inner<A> {
 
     /// drops this slot's keyboard, touch and pointer routing
     fn clear_input_slots(&mut self, slot: usize) {
+        if self.pointer_slot == Some(slot) {
+            self.cursor = None;
+        }
         for focused in self.keyboard_slots.values_mut() {
             if *focused == Some(slot) {
                 *focused = None;
@@ -826,6 +832,7 @@ impl<A: LayerApp> Inner<A> {
 
     fn release_pointer(&mut self) {
         self.pointer = None;
+        self.cursor = None;
         if let Some(slot) = self.pointer_slot.take()
             && let Some(core) = self.window_core_mut(slot)
         {
@@ -1346,6 +1353,23 @@ impl<A: LayerApp> Inner<A> {
                 }
             } else {
                 window.stalled_redraw_since = None;
+            }
+        }
+        // applies in every phase: AwaitingOutput and Settling surfaces are mapped and
+        // hoverable even though their application does not run
+        if let Some(slot) = self.pointer_slot {
+            let icon = self
+                .windows
+                .get(slot)
+                .and_then(|window| window.as_ref())
+                .and_then(|window| window.core.as_ref())
+                .map(Core::cursor)
+                .unwrap_or_default();
+            if self.cursor != Some(icon)
+                && let Some(pointer) = &self.pointer
+                && pointer.set_cursor(&self.conn, icon).is_ok()
+            {
+                self.cursor = Some(icon);
             }
         }
         // a hidden build may have asked to show the window again

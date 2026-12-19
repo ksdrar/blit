@@ -233,7 +233,7 @@ impl<A: LayerApp> KeyboardHandler for Inner<A> {
 impl<A: LayerApp> PointerHandler for Inner<A> {
     fn pointer_frame(
         &mut self,
-        conn: &Connection,
+        _conn: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_pointer::WlPointer,
         events: &[smithay_client_toolkit::seat::pointer::PointerEvent],
@@ -250,9 +250,8 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
             match &event.kind {
                 PointerEventKind::Enter { .. } => {
                     self.pointer_slot = Some(slot);
-                    if let Some(pointer) = &self.pointer {
-                        let _ = pointer.set_cursor(conn, smithay_client_toolkit::seat::pointer::CursorIcon::Default);
-                    }
+                    // the next tick applies this window's requested cursor
+                    self.cursor = None;
                     if let Some(core) = &mut window.core {
                         core.push_input(Input::MouseMove {
                             position,
@@ -271,6 +270,7 @@ impl<A: LayerApp> PointerHandler for Inner<A> {
                 PointerEventKind::Leave { .. } => {
                     if self.pointer_slot == Some(slot) {
                         self.pointer_slot = None;
+                        self.cursor = None;
                     }
                     window.axis_active = false;
                     if let Some(core) = &mut window.core {

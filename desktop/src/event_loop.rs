@@ -136,6 +136,7 @@ impl<A: Application> Session<A> {
                         core: Core::new(window.clone(), app, context, executor, core_input)?,
                         window,
                         cursor: None,
+                        last_cursor: None,
                         error: None,
                         stalled_redraw_since: None,
                     })
@@ -212,6 +213,8 @@ struct Runner<A: Application> {
     core: Core<A>,
     window: Arc<Window>,
     cursor: Option<PhysicalPosition<f64>>,
+    // last icon passed to the window, so unchanged requests cost nothing
+    last_cursor: Option<blit::input::CursorIcon>,
     error: Option<RunError>,
     // when work was first seen waiting on a presenting redraw that did not arrive;
     // reset whenever an unpresented build runs
@@ -233,6 +236,7 @@ impl<A: Application> Runner<A> {
             Ok(Flow::Continue) => {}
             Err(error) => self.fail(event_loop, error),
         }
+        self.apply_cursor();
     }
 
     fn redraw_unpresented(&mut self, event_loop: &ActiveEventLoop) {
@@ -240,6 +244,15 @@ impl<A: Application> Runner<A> {
             Ok(Flow::Quit) => event_loop.exit(),
             Ok(Flow::Continue) => {}
             Err(error) => self.fail(event_loop, error),
+        }
+        self.apply_cursor();
+    }
+
+    fn apply_cursor(&mut self) {
+        let icon = self.core.cursor();
+        if self.last_cursor != Some(icon) {
+            self.window.set_cursor(icon);
+            self.last_cursor = Some(icon);
         }
     }
 }
@@ -305,6 +318,11 @@ impl<A: Application> ApplicationHandler<Event<A::Input>> for Runner<A> {
             WindowEvent::CursorLeft { .. } => {
                 self.window.request_redraw();
                 self.core.push_input(Input::MouseLeave);
+            }
+            WindowEvent::CursorEntered { .. } => {
+                // force a fresh set_cursor call so the window re-asserts it on enter
+                self.last_cursor = None;
+                self.apply_cursor();
             }
             WindowEvent::Focused(true) => {
                 self.core.redraw_requested();

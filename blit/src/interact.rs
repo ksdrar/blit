@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{input::CursorIcon, node::StoredNode, *};
 
 /// handle input for your widget
 ///
@@ -122,6 +122,7 @@ pub struct InteractCx<'a, T> {
     input: &'a Input<T>,
     keyboard_target: Option<u32>,
     keyboard_claimed: &'a mut bool,
+    cursor: &'a mut CursorRequest,
     time: Duration,
 }
 
@@ -195,6 +196,15 @@ impl<'a, T: Scalar> InteractCx<'a, T> {
     /// this frame's input regardless of focus or claims
     pub fn input(&self) -> &'a Input<T> {
         self.input
+    }
+
+    /// requests the pointer cursor shape for this widget
+    ///
+    /// call it while the widget is hovered or holds a gesture, for example from
+    /// [`Self::hovered`]. resolution follows [`Tree::cursor`](crate::Tree::cursor)
+    pub fn cursor(&mut self, icon: CursorIcon) {
+        let owns = owns_contact(self.contacts, self.id);
+        self.cursor.request(self.id, icon, owns);
     }
 
     /// scrolling over this widget, or the cancellation of a sequence it held
@@ -331,6 +341,100 @@ pub struct InteractionState<T> {
     scroll: Option<TrackedScroll>,
     hits: Vec<HitItem<T>>,
     kinds: Kinds<T>,
+    pub(crate) cursor: CursorRequest,
+}
+
+/// cursor shape requests collected during a build, resolved against its final nodes
+#[derive(Default)]
+pub(crate) struct CursorRequest {
+    entries: Vec<CursorEntry>,
+    hover: Option<Id>,
+    order: u32,
+    resolved: CursorIcon,
+}
+
+struct CursorEntry {
+    id: Id,
+    icon: CursorIcon,
+    owns: bool,
+    order: u32,
+}
+
+/// ordering key for cursor requests: ownership, hover chain, higher node index, later request
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CursorRank {
+    owns: bool,
+    on_hover: bool,
+    node: u32,
+    order: u32,
+}
+
+impl CursorRequest {
+    fn begin(&mut self, hover: Option<Id>) {
+        self.entries.clear();
+        self.hover = hover;
+        self.order = 0;
+        self.resolved = CursorIcon::Default;
+    }
+
+    pub(crate) fn request(&mut self, id: Id, icon: CursorIcon, owns: bool) {
+        self.entries.push(CursorEntry {
+            id,
+            icon,
+            owns,
+            order: self.order,
+        });
+        self.order = self.order.wrapping_add(1);
+    }
+
+    /// resolves the winning request against this build's nodes
+    ///
+    /// a request from a node owning an active contact wins, then requests from the
+    /// hovered node or its ancestors, then the higher node index, then the later request
+    pub(crate) fn resolve(&mut self, slots: &Slots, nodes: &[StoredNode]) {
+        let hover = self.hover.and_then(|id| slots.node(id)).map(|node| node.index() as u32);
+        let mut best: Option<(CursorRank, CursorIcon)> = None;
+        for entry in &self.entries {
+            let Some(node) = slots.node(entry.id) else {
+                continue;
+            };
+            let index = node.index() as u32;
+            let on_hover = hover.is_some_and(|hover| index <= hover && hover <= nodes[index as usize].subtree_end);
+            let key = CursorRank {
+                owns: entry.owns,
+                on_hover,
+                node: index,
+                order: entry.order,
+            };
+            if best.is_none_or(|(current, _)| key > current) {
+                best = Some((key, entry.icon));
+            }
+        }
+        self.resolved = best.map_or(CursorIcon::Default, |(_, icon)| icon);
+    }
+
+    pub(crate) fn icon(&self) -> CursorIcon {
+        self.resolved
+    }
+}
+
+/// whether `id` owns an active contact
+fn owns_contact<T>(contacts: &[TrackedContact<T>], id: Id) -> bool {
+    contacts.iter().any(|contact| {
+        !matches!(contact.phase, Phase::Ended | Phase::Cancelled)
+            && match contact.route {
+                Route::Captured { owner } => owner == id,
+                Route::Pending { claim: Some(claim), .. } => claim == id,
+                _ => false,
+            }
+    })
+}
+
+impl<T> InteractionState<T> {
+    pub(crate) fn request_cursor(&mut self, id: Id, icon: CursorIcon) {
+        let owns = owns_contact(&self.contacts, id);
+        self.cursor.request(id, icon, owns);
+    }
 }
 
 impl<T: Scalar> InteractionState<T> {
@@ -375,6 +479,7 @@ impl<T: Scalar> InteractionState<T> {
                         input: &Input::None,
                         keyboard_target: None,
                         keyboard_claimed: &mut true,
+                        cursor: &mut self.cursor,
                         time,
                     },
                 );
@@ -535,10 +640,11 @@ impl<T: Scalar> InteractionState<T> {
             }
             Input::None | Input::Text(_) | Input::Key(_) | Input::ModifiersChanged(_) => {}
         }
-        let hover = self
+        let hovered = self
             .mouse_position
-            .and_then(|position| hit(&self.hits, &self.clips, position))
-            .map(|hit| hit.node);
+            .and_then(|position| hit(&self.hits, &self.clips, position));
+        self.cursor.begin(hovered.map(|hit| hit.id));
+        let hover = hovered.map(|hit| hit.node);
         for tracked in &mut self.contacts {
             tracked.hit = hit(&self.hits, &self.clips, tracked.position).map(|hit| hit.node);
         }
@@ -551,6 +657,7 @@ impl<T: Scalar> InteractionState<T> {
             },
             None => (None, false),
         };
+        let cursor_request = &mut self.cursor;
         let kinds = &mut self.kinds;
         for index in 0..kinds.slots.len() {
             let slot = kinds.slots[index];
@@ -570,6 +677,7 @@ impl<T: Scalar> InteractionState<T> {
                     input,
                     keyboard_target,
                     keyboard_claimed: &mut keyboard_claimed,
+                    cursor: cursor_request,
                     time,
                 },
             );
@@ -759,6 +867,7 @@ pub fn resolve<C: Context>(tree: &mut Tree<C>) {
             }
         }
     }
+    tree.interaction.cursor.resolve(&tree.slots, &tree.nodes);
 }
 
 fn hit<T: Scalar>(hits: &[HitItem<T>], clips: &[ResolvedClip<T>], position: Point<T>) -> Option<HitItem<T>> {

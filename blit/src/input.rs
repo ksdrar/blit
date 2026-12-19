@@ -1,5 +1,7 @@
 use alloc::string::String;
 
+pub use cursor_icon::CursorIcon;
+
 use crate::Point;
 
 #[derive(Clone, Debug, Default, PartialEq)]

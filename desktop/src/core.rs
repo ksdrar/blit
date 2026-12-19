@@ -243,6 +243,10 @@ impl<A: Application> Core<A> {
         self.modifiers
     }
 
+    pub(crate) fn cursor(&self) -> blit::input::CursorIcon {
+        self.tree.cursor()
+    }
+
     pub(crate) fn set_modifiers(&mut self, modifiers: Modifiers) {
         if self.modifiers == modifiers {
             return;

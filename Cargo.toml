@@ -37,6 +37,7 @@ blit-profile = { path = "profile", version = "0.1.0" }
 blit-widget = { path = "widget", version = "0.1.0" }
 blit-text-parley = { path = "gui/text-parley", version = "0.1.0" }
 blit-util = { path = "util", version = "0.1.0" }
+cursor-icon = { version = "1.2.0", default-features = false }
 hashbrown = "0.17.1"
 libm = "0.2.16"
 pollster = "1.0.0"

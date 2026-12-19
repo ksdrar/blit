@@ -1,12 +1,25 @@
-use blit::{ContactId, ContactSource, InteractCx, Phase, Scalar, input::MouseButton};
+use blit::{
+    ContactId, ContactSource, InteractCx, Phase, Scalar,
+    input::{CursorIcon, MouseButton},
+};
 
 use crate::Context;
 
-/// clicks and press feedback
-///
-/// touch movement past [`Context::SLOP`] yields to dragging
-#[derive(Clone, Copy, Debug)]
-pub struct Interact;
+blit::builder! {
+    /// clicks and press feedback
+    ///
+    /// touch movement past [`Context::SLOP`] yields to dragging
+    #[derive(Clone, Copy, Debug)]
+    pub struct Interact {
+        new(),
+        /// pointer cursor requested while hovered or holding a mouse press
+        ///
+        /// None emits no request, so a hovered ancestor can still request its own cursor;
+        /// use `Some(CursorIcon::Default)` to force the default arrow
+        #[into]
+        cursor: Option<CursorIcon> = Some(CursorIcon::Pointer),
+    }
+}
 
 /// the response of [`Interact`]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -30,6 +43,7 @@ impl<C: Context> blit::Interact<C> for Interact {
         let mut active = false;
         let mut clicked = false;
         let mut contact_id = None;
+        let mut mouse_active = false;
         // claims last one update, so keep claiming while it is still a click
         if let Some(id) = *press
             && let Some(mut contact) = cx.contacts().find(|contact| contact.id == id)
@@ -42,6 +56,7 @@ impl<C: Context> blit::Interact<C> for Interact {
             if (mouse || x * x + y * y < slop * slop) && contact.claim() {
                 active = !matches!(contact.phase, Phase::Ended | Phase::Cancelled);
                 clicked = contact.phase == Phase::Ended && contact.over;
+                mouse_active = active && mouse;
                 if active || clicked {
                     contact_id = Some(contact.id);
                 }
@@ -64,6 +79,12 @@ impl<C: Context> blit::Interact<C> for Interact {
                 contact_id = Some(contact.id);
             }
         }
+        // a captured mouse press keeps its cursor even when the pointer leaves
+        if let Some(cursor) = self.cursor
+            && (cx.hovered() || mouse_active)
+        {
+            cx.cursor(cursor);
+        }
         Response {
             active,
             activated: active && !was_active,
@@ -78,17 +99,84 @@ impl<C: Context> blit::Interact<C> for Interact {
 #[cfg(test)]
 mod tests {
     use blit::{
-        Point, Tree, Ui,
+        Point, Rect, Tree, Ui,
         input::{
-            Input,
+            CursorIcon, Input,
             TouchPhase::{Cancel, Down, Move, Up},
         },
     };
 
     use crate::{
         interact,
+        layout::rect,
         test::{TestContext, pointer, step},
     };
+
+    #[test]
+    fn hover_requests_pointer_cursor() {
+        let mut tree = Tree::<TestContext>::default();
+        let mut press = |input| {
+            step(&mut tree, input, |ui: Ui<'_, TestContext>| {
+                let mut root = ui.layout(rect::new());
+                root.child()
+                    .item(Rect::new(0.0, 0.0, 50.0, 50.0))
+                    .ui()
+                    .interact(interact::press())
+            });
+            tree.cursor()
+        };
+        assert_eq!(press(Input::None), CursorIcon::Default);
+        assert_eq!(press(pointer(None, Move, 10.0, 10.0)), CursorIcon::Pointer);
+        assert_eq!(press(pointer(None, Move, 60.0, 60.0)), CursorIcon::Default);
+        // a captured mouse press keeps the pointer while dragging outside
+        assert_eq!(press(pointer(None, Down, 10.0, 10.0)), CursorIcon::Pointer);
+        assert_eq!(press(pointer(None, Move, 60.0, 60.0)), CursorIcon::Pointer);
+    }
+
+    #[test]
+    fn opts_out_without_blocking_an_ancestor() {
+        let mut tree = Tree::<TestContext>::default();
+        let build = |ui: Ui<'_, TestContext>| {
+            let mut root = ui.layout(rect::new());
+            let mut parent = root.child().item(Rect::new(0.0, 0.0, 100.0, 100.0)).ui();
+            parent.interact(interact::press());
+            parent
+                .layout(rect::new())
+                .child()
+                .item(Rect::new(0.0, 0.0, 50.0, 50.0))
+                .ui()
+                .interact(interact::press().cursor(None));
+        };
+        step(&mut tree, Input::None, build);
+        step(&mut tree, pointer(None, Move, 10.0, 10.0), build);
+        // None emits no request, so the hovered parent's pointer still applies
+        assert_eq!(tree.cursor(), CursorIcon::Pointer);
+    }
+
+    #[test]
+    fn cursor_requests_follow_the_builder() {
+        let mut tree = Tree::<TestContext>::default();
+        // interactions run at the start of the next build, so each config gets a second frame
+        let cursor = |tree: &mut Tree<TestContext>, interaction| {
+            for input in [pointer(None, Move, 10.0, 10.0), Input::None] {
+                step(tree, input, move |ui: Ui<'_, TestContext>| {
+                    let mut root = ui.layout(rect::new());
+                    root.child()
+                        .item(Rect::new(0.0, 0.0, 50.0, 50.0))
+                        .ui()
+                        .interact(interaction)
+                });
+            }
+            tree.cursor()
+        };
+        // opted out, explicit override, and the default
+        assert_eq!(cursor(&mut tree, interact::press().cursor(None)), CursorIcon::Default);
+        assert_eq!(
+            cursor(&mut tree, interact::press().cursor(CursorIcon::Text)),
+            CursorIcon::Text
+        );
+        assert_eq!(cursor(&mut tree, interact::press()), CursorIcon::Pointer);
+    }
 
     #[test]
     fn presses() {

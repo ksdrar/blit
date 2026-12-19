@@ -108,4 +108,38 @@ mod test {
             (None, TouchPhase::Cancel) => Input::Cancel,
         }
     }
+
+    #[test]
+    fn hover_chain_outranks_later_siblings() {
+        use blit::{
+            Rect, Tree, Ui,
+            input::{CursorIcon, Input, Modifiers},
+        };
+
+        let mut tree = Tree::<TestContext>::default();
+        let build = |ui: Ui<'_, TestContext>| {
+            let mut root = ui.layout(crate::layout::rect::new());
+            {
+                let mut first = root.child().item(Rect::new(0.0, 0.0, 50.0, 50.0)).ui();
+                first.interact(crate::interact::focus());
+                first.cursor(CursorIcon::Pointer);
+            }
+            {
+                let mut second = root.child().item(Rect::new(100.0, 100.0, 50.0, 50.0)).ui();
+                second.interact(crate::interact::focus());
+                second.cursor(CursorIcon::Text);
+            }
+        };
+        step(&mut tree, Input::None, build);
+        // the pointer is over the first child, so its request outranks the later sibling
+        step(
+            &mut tree,
+            Input::MouseMove {
+                position: Point::new(10.0, 10.0),
+                modifiers: Modifiers::NONE,
+            },
+            build,
+        );
+        assert_eq!(tree.cursor(), CursorIcon::Pointer);
+    }
 }

@@ -1,4 +1,4 @@
-use blit::{Axis, Container, LayoutCx, Scalar, Scope, Size, Ui};
+use blit::{Axis, Container, LayoutCx, Scalar, Scope, Size, Ui, input::CursorIcon};
 
 use crate::{Context, interact};
 
@@ -59,6 +59,13 @@ impl<T: Scalar> Resize<'_, T> {
                 hovered: press.hovered,
                 active: press.active || drag.active,
             };
+            if grip.hovered || grip.active {
+                part.cursor(match edge {
+                    ResizeEdge::Right => CursorIcon::EResize,
+                    ResizeEdge::Bottom => CursorIcon::SResize,
+                    ResizeEdge::Corner => CursorIcon::SeResize,
+                });
+            }
             (grip, drag.delta)
         };
         let (right, right_delta) = grip_input(1, ResizeEdge::Right);
@@ -150,5 +157,56 @@ impl<C: Context<Scalar = T>, T: Scalar> blit::Layout<C> for Layout<T> {
             cx.set_offset(child, offset);
             cx.set_child_z_index(child, z_index);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blit::{
+        Tree, Ui,
+        input::{CursorIcon, Input},
+    };
+
+    use super::*;
+    use crate::test::{TestContext, pointer, step};
+
+    #[test]
+    fn grips_request_edge_cursors() {
+        let mut tree = Tree::<TestContext>::default();
+        let mut state = ResizeState::default();
+        let mut next = |input| {
+            step(&mut tree, input, |ui: Ui<'_, TestContext>| {
+                let mut parts = Resize::new(&mut state).grip_size(Size::uniform(10.0)).begin(ui);
+                while let Some(_grip) = parts.next_grip() {}
+                parts.content().insert(());
+            });
+            tree.cursor()
+        };
+        assert_eq!(next(Input::None), CursorIcon::Default);
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Move, 195.0, 100.0)),
+            CursorIcon::EResize
+        );
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Move, 100.0, 195.0)),
+            CursorIcon::SResize
+        );
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Move, 195.0, 195.0)),
+            CursorIcon::SeResize
+        );
+        // the active drag keeps its resize cursor and survives leaving the grip
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Down, 195.0, 100.0)),
+            CursorIcon::EResize
+        );
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Move, 195.0, 103.0)),
+            CursorIcon::EResize
+        );
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Move, 100.0, 100.0)),
+            CursorIcon::EResize
+        );
     }
 }

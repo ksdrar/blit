@@ -13,6 +13,9 @@ autotests = false
 [lib]
 name = "blit"
 
+[dependencies]
+cursor-icon.workspace = true
+
 [dev-dependencies]
 divan = "0.1.21"
 

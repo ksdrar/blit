@@ -31,7 +31,7 @@ impl Dock {
         );
         let mut toolbar = shell.child().layout(flex::row().align(Align::Center)).pad(sz::XS);
         toolbar.clip_rounded(16.0);
-        toolbar.interact(interact::press());
+        toolbar.interact(interact::press().cursor(None));
         toolbar.insert(
             Rectangle::new()
                 .background(LinearGradient::new(&colors::BUTTON).angle(90.0))

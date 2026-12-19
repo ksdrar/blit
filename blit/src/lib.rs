@@ -499,6 +499,16 @@ impl<C: Context> Tree<C> {
         self.bump = bump;
     }
 
+    /// the pointer cursor shape requested by the latest layout, or `Default` when none
+    ///
+    /// requests resolve by node identity after layout: a request from a node owning an
+    /// active contact wins, then requests from the hovered node or its ancestors, then the
+    /// higher node index, then the later request. drivers apply it to their surface; see
+    /// [`Ui::cursor`](crate::Ui::cursor)
+    pub fn cursor(&self) -> input::CursorIcon {
+        self.interaction.cursor.icon()
+    }
+
     /// when the next frame is due, which is the last build's time while one is pending
     pub fn next_wake(&self) -> Option<Duration> {
         if self.frame_requested || self.settle {

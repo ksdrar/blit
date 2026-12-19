@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{input::CursorIcon, *};
 
 /// a single node in the tree being built
 ///
@@ -57,6 +57,17 @@ impl<'ui, C: Context> Ui<'ui, C> {
         stored.target = reference.unwrap_or(stored.parent);
         stored.place = id;
         stored.place_scope = node;
+        self
+    }
+
+    /// requests the pointer cursor shape for this node
+    ///
+    /// request it only while the node is hovered or holds a gesture, for example from a
+    /// response's `hovered` field; a request is honored even when the pointer is elsewhere.
+    /// resolution follows [`Tree::cursor`](crate::Tree::cursor)
+    pub fn cursor(&mut self, icon: CursorIcon) -> &mut Self {
+        let id = self.id;
+        self.tree.interaction.request_cursor(id, icon);
         self
     }
 
@@ -664,6 +675,13 @@ impl<'ui, C: Context> NodeRef<'ui, C> {
             false,
             Location::caller(),
         )
+    }
+
+    /// see [`Ui::cursor`]
+    ///
+    /// the target need not be built yet: requests resolve by id after the build
+    pub fn cursor(&mut self, icon: CursorIcon) {
+        self.tree.interaction.request_cursor(self.target, icon);
     }
 
     /// see [`Ui::focus`]

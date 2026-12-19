@@ -1,4 +1,4 @@
-use blit::{Axis, Container, LayoutCx, Scalar, Scope, Ui};
+use blit::{Axis, Container, LayoutCx, Scalar, Scope, Ui, input::CursorIcon};
 
 use crate::{Context, interact};
 
@@ -42,7 +42,14 @@ impl<T: Scalar> Split<'_, T> {
         let divider_id = ui.resolve(scope, DIVIDER);
         let (press, drag) = {
             let mut part = ui.node(divider_id);
-            (part.interact(interact::press()), part.interact(interact::drag()))
+            let (press, drag) = (part.interact(interact::press()), part.interact(interact::drag()));
+            if press.hovered || press.active || drag.active {
+                part.cursor(match axis {
+                    Axis::Horizontal => CursorIcon::ColResize,
+                    Axis::Vertical => CursorIcon::RowResize,
+                });
+            }
+            (press, drag)
         };
         let first_id = ui.resolve(scope, FIRST);
         let measured = ui.node(first_id).area().map(|area| axis.extent(area.size()));
@@ -192,5 +199,46 @@ impl<T: Scalar> Layout<T> {
             )
         }
         .min(available)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blit::{
+        Tree, Ui,
+        input::{CursorIcon, Input},
+    };
+
+    use super::*;
+    use crate::test::{TestContext, pointer, step};
+
+    #[test]
+    fn divider_requests_a_resize_cursor() {
+        let mut tree = Tree::<TestContext>::default();
+        let mut state = SplitState::default();
+        let mut next = |input| {
+            step(&mut tree, input, |ui: Ui<'_, TestContext>| {
+                let mut parts = Split::new(&mut state).divider_extent(10.0).begin(ui);
+                parts.first().insert(());
+                let _ = parts.divider();
+                parts.second().insert(());
+            });
+            tree.cursor()
+        };
+        assert_eq!(next(Input::None), CursorIcon::Default);
+        // the divider spans x 95..105 in a 200 wide area
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Move, 100.0, 100.0)),
+            CursorIcon::ColResize
+        );
+        // the active drag keeps its resize cursor over the divider
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Down, 100.0, 100.0)),
+            CursorIcon::ColResize
+        );
+        assert_eq!(
+            next(pointer(None, blit::input::TouchPhase::Move, 103.0, 100.0)),
+            CursorIcon::ColResize
+        );
     }
 }

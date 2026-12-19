@@ -3,7 +3,7 @@ use core::time::Duration;
 
 use blit::{
     Axis, KeyboardEvent, Point, Rect, Scalar, Sides, Ui,
-    input::{Input, Key, Modifiers, MouseButton, TouchPhase},
+    input::{CursorIcon, Input, Key, Modifiers, MouseButton, TouchPhase},
 };
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
@@ -182,6 +182,9 @@ pub fn drive<C: Context + Clipboard, R: Copy>(
     } else {
         interact::drag().axis(Axis::Horizontal)
     });
+    if press.hovered || drag.active {
+        ui.cursor(CursorIcon::Text);
+    }
     let editing = ui.interact(interact::keyboard(move |event| keymap(event, multiline)).require_focus(true));
     let mut focused = focus;
     if focused && editing == Some(Edit::Blur) {
@@ -684,5 +687,60 @@ fn boundary(value: &str, offset: usize) -> usize {
         offset
     } else {
         graphemes.prev_boundary(value, 0).ok().flatten().unwrap_or(0)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use blit::{Rect, Sides, Tree, Ui, input::CursorIcon};
+
+    use super::*;
+    use crate::{
+        Clipboard,
+        test::{TestContext, pointer, step},
+    };
+
+    impl Clipboard for TestContext {
+        fn copy(&mut self, _: &str) {}
+
+        fn request_paste(&mut self) {}
+
+        fn paste(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    #[test]
+    fn text_cursor_survives_hover_and_selection_drag() {
+        let mut tree = Tree::<TestContext>::default();
+        let mut state = State::<f32>::new();
+        let mut next = |input| {
+            step(&mut tree, input, |ui: Ui<'_, TestContext>| {
+                let mut root = ui.layout(crate::layout::rect::new());
+                {
+                    let mut field = root.child().item(Rect::new(0.0, 0.0, 100.0, 30.0)).ui();
+                    drive(
+                        &mut field,
+                        &mut state,
+                        false,
+                        default_keymap,
+                        Sides::all(0.0),
+                        |_, _| (),
+                        |_, _, _, _, _| 0,
+                        |_, _, area, _, _, _| area,
+                    );
+                }
+                {
+                    let mut other = root.child().item(Rect::new(120.0, 0.0, 50.0, 50.0)).ui();
+                    other.interact(interact::press());
+                }
+            });
+            tree.cursor()
+        };
+        assert_eq!(next(Input::None), CursorIcon::Default);
+        assert_eq!(next(pointer(None, TouchPhase::Move, 50.0, 15.0)), CursorIcon::Text);
+        assert_eq!(next(pointer(None, TouchPhase::Down, 50.0, 15.0)), CursorIcon::Text);
+        assert_eq!(next(pointer(None, TouchPhase::Move, 60.0, 15.0)), CursorIcon::Text);
+        // a selection drag keeps the I-beam even over a clickable sibling
+        assert_eq!(next(pointer(None, TouchPhase::Move, 150.0, 15.0)), CursorIcon::Text);
     }
 }

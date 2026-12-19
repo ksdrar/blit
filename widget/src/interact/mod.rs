@@ -5,7 +5,7 @@ pub mod press;
 pub mod scroll;
 
 pub fn press() -> press::Interact {
-    press::Interact
+    press::Interact::new()
 }
 
 pub fn drag() -> drag::Interact {
