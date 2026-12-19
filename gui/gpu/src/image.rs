@@ -52,6 +52,9 @@ fn draw(request: &Image, cx: &mut DrawContext<'_>) {
         if mask_color.is_some() {
             flags |= image_flag::MASK;
         }
+        if image.luma {
+            flags |= image_flag::LUMA;
+        }
         if request.colorize.is_some() {
             flags |= image_flag::COLORIZE;
         }

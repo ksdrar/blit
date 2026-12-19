@@ -448,6 +448,10 @@ fn profiles_gpu_pass_timestamps() {
 }
 
 fn native_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer)> {
+    native_renderer_with(RendererConfig::default())
+}
+
+fn native_renderer_with(config: RendererConfig) -> Option<(wgpu::Device, wgpu::Queue, Renderer)> {
     #[cfg(target_os = "linux")]
     let backends = wgpu::Backends::VULKAN;
     #[cfg(target_os = "macos")]
@@ -472,7 +476,7 @@ fn native_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer)> {
         queue.clone(),
         wgpu::TextureFormat::Rgba8Unorm,
         Box::new(text),
-        RendererConfig::default(),
+        config,
     );
     Some((device, queue, renderer))
 }
@@ -1208,4 +1212,272 @@ fn gpu_effects_present_fallbacks_validate() {
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "present fallback validation error: {error:?}");
     }
+}
+
+#[test]
+fn luma8_uses_r8_texture_and_formats_correctly() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let target = native_target(&device, 16, 16);
+    let background = LogicalRect::new(0.0, 0.0, 16.0, 16.0);
+    let luma = renderer.create_image(ImageData::new(
+        ImagePixels::Static(&[0, 64, 128, 255]),
+        ImageFormat::Luma8,
+        2,
+        2,
+    ));
+    assert_eq!(renderer.image_format(&luma), Some(wgpu::TextureFormat::R8Unorm));
+    Rectangle::new()
+        .background(Color::rgb(20, 30, 40))
+        .paint(background, &mut renderer);
+    renderer.paint(LogicalRect::new(0.0, 0.0, 2.0, 2.0), &Image::new(&luma));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert_eq!(pixel_at(&bytes, row_bytes, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 1, 0), [64, 64, 64, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 0, 1), [128, 128, 128, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 1, 1), [255, 255, 255, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 3, 3), [20, 30, 40, 255]);
+
+    // bilinear fast path must apply the same luma formatting
+    let uniform = renderer.create_image(ImageData::new(ImagePixels::Static(&[128; 4]), ImageFormat::Luma8, 2, 2));
+    Rectangle::new()
+        .background(Color::BLACK)
+        .paint(background, &mut renderer);
+    renderer.paint(
+        LogicalRect::new(0.0, 0.0, 4.0, 4.0),
+        &Image::new(&uniform).sampling(ImageSampling::Bilinear),
+    );
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let center = pixel_at(&bytes, row_bytes, 2, 2);
+    assert!(
+        center[0].abs_diff(128) <= 2 && center[0] == center[1] && center[1] == center[2] && center[3] == 255,
+        "got {center:?}"
+    );
+}
+
+#[test]
+fn blur_source_cache_reclaims_and_redraws_after_idle_prune() {
+    let Some((device, queue, mut renderer)) = native_renderer_with(RendererConfig {
+        snapshot_idle_frames: 1,
+        ..RendererConfig::default()
+    }) else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let target = native_target(&device, 32, 32);
+    let full = LogicalRect::new(0.0, 0.0, 32.0, 32.0);
+    Rectangle::new()
+        .background(Color::rgb(255, 0, 0))
+        .paint(full, &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+    renderer.render(&target);
+    let _ = readback_pixels(&device, &queue, &target);
+
+    // idle release clears both the source texture and blur cache
+    renderer.advance_idle();
+    renderer.advance_idle();
+
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 255))
+        .paint(full, &mut renderer);
+    renderer.paint(full, &blit_gui::blur::BackdropBlur::new(2.0));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let center = pixel_at(&bytes, row_bytes, 16, 16);
+    assert!(
+        center[2] > 240 && center[0] < 10 && center[3] == 255,
+        "stale source after idle prune: {center:?}"
+    );
+}
+
+#[test]
+fn luma8_partial_image_and_padded_stride() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let target = native_target(&device, 16, 16);
+    let background = LogicalRect::new(0.0, 0.0, 16.0, 16.0);
+    let mut partial = ImageData::new(ImagePixels::Static(&[200]), ImageFormat::Luma8, 1, 1);
+    partial.size.width = 3;
+    partial.texture_rect = Rect {
+        x: 1,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let partial = renderer.create_image(partial);
+    Rectangle::new()
+        .background(Color::rgb(20, 30, 40))
+        .paint(background, &mut renderer);
+    renderer.paint(LogicalRect::new(0.0, 8.0, 3.0, 1.0), &Image::new(&partial));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert_eq!(pixel_at(&bytes, row_bytes, 0, 8), [20, 30, 40, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 1, 8), [200, 200, 200, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 2, 8), [20, 30, 40, 255]);
+
+    let mut padded = ImageData::new(
+        ImagePixels::Static(&[10, 20, 99, 99, 30, 40, 99, 99]),
+        ImageFormat::Luma8,
+        2,
+        2,
+    );
+    padded.stride_bytes = 4;
+    let padded = renderer.create_image(padded);
+    Rectangle::new()
+        .background(Color::BLACK)
+        .paint(background, &mut renderer);
+    renderer.paint(LogicalRect::new(4.0, 8.0, 2.0, 2.0), &Image::new(&padded));
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert_eq!(pixel_at(&bytes, row_bytes, 4, 8), [10, 10, 10, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 5, 8), [20, 20, 20, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 4, 9), [30, 30, 30, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 5, 9), [40, 40, 40, 255]);
+}
+
+#[test]
+fn backdrop_blur_shader_subrect_and_release_retained() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let target = native_target(&device, 128, 128);
+    let draw = |renderer: &mut Renderer| {
+        Rectangle::new()
+            .background(Color::rgb(0, 0, 0))
+            .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), renderer);
+        Rectangle::new()
+            .background(Color::WHITE)
+            .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), renderer);
+        renderer.paint(
+            LogicalRect::new(32.0, 32.0, 64.0, 64.0),
+            &blit_gui::blur::BackdropBlur::new(2.0),
+        );
+    };
+    draw(&mut renderer);
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let near = |actual: u8, expected: i32| (i32::from(actual) - expected).abs() <= 3;
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 63, 64)[0], 85),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 63, 64)
+    );
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 64)[0], 170),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 64)
+    );
+    assert_eq!(pixel_at(&bytes, row_bytes, 16, 16), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 108, 108), [255, 255, 255, 255]);
+
+    renderer.release_retained();
+    draw(&mut renderer);
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 64)[0], 170),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 64)
+    );
+    assert_eq!(pixel_at(&bytes, row_bytes, 16, 16), [0, 0, 0, 255]);
+}
+
+#[test]
+fn frame_buffers_shrink_after_idle_and_reset_on_release() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let baseline = renderer.frame_buffer_sizes();
+    let target = native_target(&device, 32, 32);
+    let heavy = |renderer: &mut Renderer| {
+        for index in 0..300 {
+            Rectangle::new()
+                .background(Color::rgb((index % 255) as u8, 80, 160))
+                .paint(
+                    LogicalRect::new((index % 10) as f32, (index / 10) as f32, 0.5, 0.5),
+                    renderer,
+                );
+        }
+    };
+    heavy(&mut renderer);
+    renderer.render(&target);
+    assert!(
+        renderer.frame_buffer_sizes()[3] > baseline[3],
+        "mesh buffer did not grow"
+    );
+    for _ in 0..60 {
+        renderer.advance_idle();
+    }
+    assert_eq!(renderer.frame_buffer_sizes(), baseline);
+
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(0.0, 0.0, 4.0, 4.0), &mut renderer);
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert_eq!(pixel_at(&bytes, row_bytes, 1, 1), [255, 255, 255, 255]);
+
+    heavy(&mut renderer);
+    renderer.render(&target);
+    assert!(renderer.frame_buffer_sizes()[3] > baseline[3]);
+    renderer.release_retained();
+    assert_eq!(renderer.frame_buffer_sizes(), baseline);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(0.0, 0.0, 4.0, 4.0), &mut renderer);
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    assert_eq!(pixel_at(&bytes, row_bytes, 1, 1), [255, 255, 255, 255]);
+}
+
+#[test]
+fn backdrop_blur_mixed_regions_and_paths_in_one_frame() {
+    let Some((device, queue, mut renderer)) = native_renderer() else {
+        eprintln!("skipping native GPU test because no adapter is available");
+        return;
+    };
+    let target = native_target(&device, 128, 128);
+    Rectangle::new()
+        .background(Color::rgb(0, 0, 0))
+        .paint(LogicalRect::new(0.0, 0.0, 64.0, 128.0), &mut renderer);
+    Rectangle::new()
+        .background(Color::WHITE)
+        .paint(LogicalRect::new(64.0, 0.0, 64.0, 128.0), &mut renderer);
+    // shader path with a small read region, then compute path with a larger one
+    renderer.paint(
+        LogicalRect::new(48.0, 16.0, 32.0, 32.0),
+        &blit_gui::blur::BackdropBlur::new(2.0),
+    );
+    renderer.paint(
+        LogicalRect::new(48.0, 64.0, 32.0, 32.0),
+        &blit_gui::blur::BackdropBlur::new(18.0),
+    );
+    renderer.render(&target);
+    let (bytes, row_bytes) = readback_pixels(&device, &queue, &target);
+    let near = |actual: u8, expected: i32| (i32::from(actual) - expected).abs() <= 4;
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 63, 32)[0], 85),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 63, 32)
+    );
+    assert!(
+        near(pixel_at(&bytes, row_bytes, 64, 32)[0], 170),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 32)
+    );
+    assert!(
+        (90..=165).contains(&pixel_at(&bytes, row_bytes, 64, 80)[0]),
+        "got {:?}",
+        pixel_at(&bytes, row_bytes, 64, 80)
+    );
+    assert_eq!(pixel_at(&bytes, row_bytes, 8, 8), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&bytes, row_bytes, 120, 8), [255, 255, 255, 255]);
 }

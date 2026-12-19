@@ -69,6 +69,9 @@ pub trait GraphicsBackend: blit_gui::Context + 'static {
     /// releases the surface while keeping the device and renderer for a later resume
     fn suspend(&mut self) {}
 
+    /// drops retained transient GPU resources without suspending the surface
+    fn release_retained(&mut self) {}
+
     /// releases the surface and renderer; the device is released when the backend is dropped
     fn shutdown(&mut self) {
         self.suspend();
@@ -89,6 +92,9 @@ pub trait GraphicsBackend: blit_gui::Context + 'static {
 
     /// clears pending inputs before a new frame
     fn reset_frame(&mut self);
+
+    /// advances retained-resource idle bookkeeping when no frame is presented
+    fn advance_idle(&mut self) {}
 
     /// returns whether a frame was presented
     ///

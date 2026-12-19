@@ -220,6 +220,15 @@ impl GraphicsBackend for Backend {
 
     fn suspend(&mut self) {
         self.active = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_retained();
+        }
+    }
+
+    fn release_retained(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_retained();
+        }
     }
 
     fn shutdown(&mut self) {
@@ -268,6 +277,12 @@ impl GraphicsBackend for Backend {
     fn reset_frame(&mut self) {
         if let Some(renderer) = &mut self.renderer {
             renderer.reset_frame();
+        }
+    }
+
+    fn advance_idle(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.advance_idle();
         }
     }
 

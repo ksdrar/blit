@@ -128,16 +128,23 @@ fn image_source(value: f32, size: f32, wrap: bool) -> f32 {
     return clamp(value, 0.0, size - 1.0);
 }
 
+fn image_format_color(instance: Instance, color: vec4<f32>) -> vec4<f32> {
+    if (instance.data.y & 8u) != 0u {
+        return instance.border_color * color.r;
+    }
+    if (instance.data.y & 32u) != 0u {
+        return vec4<f32>(color.r, color.r, color.r, 1.0);
+    }
+    return color;
+}
+
 fn image_texel(instance: Instance, source: vec2<u32>) -> vec4<f32> {
     let coordinate = bitcast<vec2<u32>>(instance.radii.xy) + source;
     if any(coordinate >= textureDimensions(image_texture)) {
         return vec4(0.0);
     }
     let texel = textureLoad(image_texture, vec2<i32>(coordinate), 0);
-    if (instance.data.y & 8u) != 0u {
-        return instance.border_color * texel.r;
-    }
-    return texel;
+    return image_format_color(instance, texel);
 }
 
 fn add_modulo(left: u32, right: u32, modulo: u32) -> u32 {
@@ -233,10 +240,7 @@ fn sample_image(instance: Instance, position: vec2<f32>) -> vec4<f32> {
         } else {
             color = textureSampleLevel(image_texture, image_sampler_cc, uv, 0.0);
         }
-        if (instance.data.y & 8u) != 0u {
-            return instance.border_color * color.r;
-        }
-        return color;
+        return image_format_color(instance, color);
     }
     source.x = image_source(source.x, size.x, wrap_x);
     source.y = image_source(source.y, size.y, wrap_y);

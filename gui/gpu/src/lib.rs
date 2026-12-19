@@ -27,14 +27,14 @@ use blit_profile::{FrameId, FrameProfiler, StageId};
 use blit_util::arena::Arena;
 use bytemuck::Zeroable;
 use pipeline::{
-    Batch, CaptureRecord, Clip, DRAW_TEXT, EffectSource, Effects, Frame, GlyphInstance, GradientStop, INITIAL_CLIPS,
-    INITIAL_DRAWS, INITIAL_GLYPHS, INITIAL_INSTANCES, INITIAL_MESH_DATA, INITIAL_STOPS, INSET_SHADOW, Instance,
-    MeshData, OUTSET_SHADOW, Pipeline, Snapshot, StoredImage, data_bind_group, grow_buffer, image_axis,
-    image_bind_group, image_flag, physical_radii, physical_rect, premultiplied, push_draw,
+    Batch, BufferShrink, CaptureRecord, Clip, DRAW_TEXT, EffectSource, Effects, Frame, GlyphInstance, GradientStop,
+    INITIAL_CLIPS, INITIAL_DRAWS, INITIAL_GLYPHS, INITIAL_INSTANCES, INITIAL_MESH_DATA, INITIAL_STOPS, INSET_SHADOW,
+    Instance, MeshData, OUTSET_SHADOW, Pipeline, Snapshot, StoredImage, data_bind_group, image_axis, image_bind_group,
+    image_flag, physical_radii, physical_rect, premultiplied, push_draw,
 };
 use render::Replay;
 pub use render::{
-    Capture, DrawContext, MAX_SNAPSHOTS, PrepareContext, Render, RenderContext, SnapshotRef, SnapshotSlot,
+    Capture, DrawContext, MAX_SNAPSHOTS, PrepareContext, Render, RenderContext, SnapshotRef, SnapshotSlot, SourceRef,
 };
 
 /// shared frame transform and rounded clip coverage for custom shaders
@@ -48,7 +48,9 @@ pub struct RendererConfig {
     /// slot textures are sized to their captured areas; slots captured in the current
     /// frame may temporarily exceed this budget
     pub snapshot_memory_bytes: Option<u64>,
-    /// number of frames an unused snapshot slot texture is retained before release
+    /// number of frames an unused retained texture (snapshot slot, source, effect target
+    /// or backend scratch) is kept before release. active scratch and frame-buffer
+    /// shrinking use their own fixed hysteresis thresholds.
     pub snapshot_idle_frames: u32,
 }
 
@@ -83,6 +85,7 @@ pub struct Renderer {
     mesh_buffer: wgpu::Buffer,
     clip_buffer: wgpu::Buffer,
     stop_buffer: wgpu::Buffer,
+    shrink: [BufferShrink; 6],
     instances: Vec<Instance>,
     glyph_instances: Vec<GlyphInstance>,
     draws: Vec<u32>,
@@ -112,7 +115,8 @@ pub struct Renderer {
     renderers: Vec<render::ErasedRenderer>,
     calls: Vec<render::Call>,
     effects: Option<Effects>,
-    effect_source: Option<EffectSource>,
+    sources: Vec<EffectSource>,
+    source_generation: u64,
     uses_effects: bool,
     snapshots: Vec<Option<Snapshot>>,
     frame_captures: Vec<CaptureRecord>,
@@ -440,6 +444,8 @@ impl Renderer {
             handle: ImageHandle::new(id.into(), blit::Size::new(1, 1)),
             filter_bind_group: empty_image_group,
             mask_color: Some(Color::TRANSPARENT),
+            luma: false,
+            format: wgpu::TextureFormat::R8Unorm,
             texture_origin: [0, 0],
         });
         let empty_image = images.get(empty).unwrap().handle.clone();
@@ -478,6 +484,7 @@ impl Renderer {
             clips: Vec::new(),
             clip_bounds: Vec::new(),
             stops: Vec::new(),
+            shrink: std::array::from_fn(|_| BufferShrink::default()),
             uploaded_instances: Vec::new(),
             uploaded_glyphs: Vec::new(),
             uploaded_draws: Vec::new(),
@@ -500,7 +507,8 @@ impl Renderer {
             renderers: Vec::new(),
             calls: Vec::new(),
             effects: None,
-            effect_source: None,
+            sources: Vec::new(),
+            source_generation: 0,
             uses_effects: false,
             snapshots: Vec::new(),
             frame_captures: Vec::new(),
@@ -545,10 +553,19 @@ impl Renderer {
             depth_or_array_layers: 1,
         };
         let source = data.pixels.bytes();
-        let (format, row_bytes, mask_color, pixels): (_, usize, _, &[u8]) = match data.format {
-            ImageFormat::Rgba8Premultiplied => (wgpu::TextureFormat::Rgba8Unorm, data.stride_bytes, None, source),
-            ImageFormat::Alpha8(color) => (wgpu::TextureFormat::R8Unorm, data.stride_bytes, Some(color), source),
-            ImageFormat::Rgb8 | ImageFormat::Luma8 | ImageFormat::Rgba8 => {
+        let (format, row_bytes, mask_color, luma, pixels): (_, usize, _, bool, &[u8]) = match data.format {
+            ImageFormat::Rgba8Premultiplied => {
+                (wgpu::TextureFormat::Rgba8Unorm, data.stride_bytes, None, false, source)
+            }
+            ImageFormat::Luma8 => (wgpu::TextureFormat::R8Unorm, data.stride_bytes, None, true, source),
+            ImageFormat::Alpha8(color) => (
+                wgpu::TextureFormat::R8Unorm,
+                data.stride_bytes,
+                Some(color),
+                false,
+                source,
+            ),
+            ImageFormat::Rgb8 | ImageFormat::Rgba8 => {
                 let pixels = (copy_size.width as usize)
                     .checked_mul(copy_size.height as usize)
                     .and_then(|pixels| pixels.checked_mul(4))
@@ -561,11 +578,6 @@ impl Renderer {
                         ImageFormat::Rgb8 => {
                             for pixel in row[..copy_size.width as usize * 3].as_chunks::<3>().0 {
                                 self.upload.extend([pixel[0], pixel[1], pixel[2], 255]);
-                            }
-                        }
-                        ImageFormat::Luma8 => {
-                            for value in &row[..copy_size.width as usize] {
-                                self.upload.extend([*value, *value, *value, 255]);
                             }
                         }
                         ImageFormat::Rgba8 => {
@@ -587,6 +599,7 @@ impl Renderer {
                     wgpu::TextureFormat::Rgba8Unorm,
                     copy_size.width as usize * 4,
                     None,
+                    false,
                     self.upload.as_slice(),
                 )
             }
@@ -624,6 +637,8 @@ impl Renderer {
             handle: ImageHandle::new(id.into(), data.size),
             filter_bind_group: bind_group,
             mask_color,
+            luma,
+            format,
             texture_origin: [data.texture_rect.x, data.texture_rect.y],
         });
         self.images.get(id).unwrap().handle.clone()
@@ -712,48 +727,7 @@ impl Renderer {
             for renderer in &self.renderers {
                 (renderer.upload)(renderer.value, &self.device, &self.queue);
             }
-            let instance_bytes = self.instances.len() as u64 * size_of::<Instance>() as u64;
-            let glyph_bytes = self.glyph_instances.len() as u64 * size_of::<GlyphInstance>() as u64;
-            let draw_bytes = self.draws.len() as u64 * size_of::<u32>() as u64;
-            let mesh_bytes = self.mesh_data.len() as u64 * size_of::<MeshData>() as u64;
-            let clip_bytes = self.clips.len() as u64 * size_of::<Clip>() as u64;
-            let stop_bytes = self.stops.len() as u64 * size_of::<GradientStop>() as u64;
-            if instance_bytes > self.instance_buffer.size()
-                || glyph_bytes > self.glyph_buffer.size()
-                || draw_bytes > self.draw_buffer.size()
-                || mesh_bytes > self.mesh_buffer.size()
-                || clip_bytes > self.clip_buffer.size()
-                || stop_bytes > self.stop_buffer.size()
-            {
-                let device = &self.device;
-                grow_buffer(device, &mut self.instance_buffer, &self.instances, "blit gpu instances");
-                grow_buffer(
-                    device,
-                    &mut self.glyph_buffer,
-                    &self.glyph_instances,
-                    "blit gpu glyph instances",
-                );
-                grow_buffer(device, &mut self.draw_buffer, &self.draws, "blit gpu draws");
-                grow_buffer(device, &mut self.mesh_buffer, &self.mesh_data, "blit gpu mesh data");
-                grow_buffer(device, &mut self.clip_buffer, &self.clips, "blit gpu clips");
-                grow_buffer(device, &mut self.stop_buffer, &self.stops, "blit gpu gradient stops");
-                self.bind_group = data_bind_group(
-                    &self.device,
-                    &self.bind_group_layout,
-                    &self.frame_buffer,
-                    &self.instance_buffer,
-                    &self.clip_buffer,
-                    &self.stop_buffer,
-                    &self.glyph_buffer,
-                    &self.mesh_buffer,
-                );
-                self.uploaded_instances.clear();
-                self.uploaded_glyphs.clear();
-                self.uploaded_draws.clear();
-                self.uploaded_mesh.clear();
-                self.uploaded_clips.clear();
-                self.uploaded_stops.clear();
-            }
+            self.update_frame_buffers();
 
             let frame_size = [width, height];
             if self.frame_size != frame_size {
@@ -887,26 +861,26 @@ impl Renderer {
                 } else if let [Batch::Custom(index)] = batches {
                     last_capture = None;
                     let call = &self.calls[*index];
-                    if let Some(reads) = call.reads
+                    if let (Some(source_index), Some(reads)) = (call.source, call.reads)
                         && reads.width > 0
                         && reads.height > 0
                     {
-                        let origin = wgpu::Origin3d {
-                            x: reads.x as u32,
-                            y: reads.y as u32,
-                            z: 0,
-                        };
+                        let source = &self.sources[source_index];
                         context.encoder().copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
                                 texture: framebuffer,
                                 mip_level: 0,
-                                origin,
+                                origin: wgpu::Origin3d {
+                                    x: reads.x as u32,
+                                    y: reads.y as u32,
+                                    z: 0,
+                                },
                                 aspect: wgpu::TextureAspect::All,
                             },
                             wgpu::TexelCopyTextureInfo {
-                                texture: &self.effect_source.as_ref().unwrap().snapshot,
+                                texture: &source.texture,
                                 mip_level: 0,
-                                origin,
+                                origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
                             },
                             wgpu::Extent3d {
@@ -1017,9 +991,233 @@ impl Renderer {
         }
     }
 
+    fn apply_buffer_replacements(&mut self, replaced: [bool; 6]) {
+        if replaced[0] {
+            self.uploaded_instances.clear();
+        }
+        if replaced[1] {
+            self.uploaded_glyphs.clear();
+        }
+        if replaced[2] {
+            self.uploaded_draws.clear();
+        }
+        if replaced[3] {
+            self.uploaded_mesh.clear();
+        }
+        if replaced[4] {
+            self.uploaded_clips.clear();
+        }
+        if replaced[5] {
+            self.uploaded_stops.clear();
+        }
+        if replaced[0] || replaced[1] || replaced[3] || replaced[4] || replaced[5] {
+            self.bind_group = data_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.frame_buffer,
+                &self.instance_buffer,
+                &self.clip_buffer,
+                &self.stop_buffer,
+                &self.glyph_buffer,
+                &self.mesh_buffer,
+            );
+        }
+    }
+
+    fn update_frame_buffers(&mut self) {
+        let replaced = [
+            self.shrink[0].update(
+                &self.device,
+                &mut self.instance_buffer,
+                &self.instances,
+                INITIAL_INSTANCES,
+                "blit gpu instances",
+            ),
+            self.shrink[1].update(
+                &self.device,
+                &mut self.glyph_buffer,
+                &self.glyph_instances,
+                INITIAL_GLYPHS,
+                "blit gpu glyph instances",
+            ),
+            self.shrink[2].update(
+                &self.device,
+                &mut self.draw_buffer,
+                &self.draws,
+                INITIAL_DRAWS,
+                "blit gpu draws",
+            ),
+            self.shrink[3].update(
+                &self.device,
+                &mut self.mesh_buffer,
+                &self.mesh_data,
+                INITIAL_MESH_DATA,
+                "blit gpu mesh data",
+            ),
+            self.shrink[4].update(
+                &self.device,
+                &mut self.clip_buffer,
+                &self.clips,
+                INITIAL_CLIPS,
+                "blit gpu clips",
+            ),
+            self.shrink[5].update(
+                &self.device,
+                &mut self.stop_buffer,
+                &self.stops,
+                INITIAL_STOPS,
+                "blit gpu gradient stops",
+            ),
+        ];
+        self.apply_buffer_replacements(replaced);
+    }
+
+    fn age_frame_buffers(&mut self) {
+        let instances: [Instance; 0] = [];
+        let glyphs: [GlyphInstance; 0] = [];
+        let draws: [u32; 0] = [];
+        let mesh: [MeshData; 0] = [];
+        let clips: [Clip; 0] = [];
+        let stops: [GradientStop; 0] = [];
+        let replaced = [
+            self.shrink[0].update(
+                &self.device,
+                &mut self.instance_buffer,
+                &instances,
+                INITIAL_INSTANCES,
+                "blit gpu instances",
+            ),
+            self.shrink[1].update(
+                &self.device,
+                &mut self.glyph_buffer,
+                &glyphs,
+                INITIAL_GLYPHS,
+                "blit gpu glyph instances",
+            ),
+            self.shrink[2].update(
+                &self.device,
+                &mut self.draw_buffer,
+                &draws,
+                INITIAL_DRAWS,
+                "blit gpu draws",
+            ),
+            self.shrink[3].update(
+                &self.device,
+                &mut self.mesh_buffer,
+                &mesh,
+                INITIAL_MESH_DATA,
+                "blit gpu mesh data",
+            ),
+            self.shrink[4].update(
+                &self.device,
+                &mut self.clip_buffer,
+                &clips,
+                INITIAL_CLIPS,
+                "blit gpu clips",
+            ),
+            self.shrink[5].update(
+                &self.device,
+                &mut self.stop_buffer,
+                &stops,
+                INITIAL_STOPS,
+                "blit gpu gradient stops",
+            ),
+        ];
+        self.apply_buffer_replacements(replaced);
+    }
+
+    fn reset_frame_buffers(&mut self) {
+        let device = self.device.clone();
+        let create = |size: u64, usage: wgpu::BufferUsages, label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        self.instance_buffer = create(
+            INITIAL_INSTANCES * size_of::<Instance>() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "blit gpu instances",
+        );
+        self.glyph_buffer = create(
+            INITIAL_GLYPHS * size_of::<GlyphInstance>() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "blit gpu glyph instances",
+        );
+        self.draw_buffer = create(
+            INITIAL_DRAWS * size_of::<u32>() as u64,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            "blit gpu draws",
+        );
+        self.mesh_buffer = create(
+            INITIAL_MESH_DATA * size_of::<MeshData>() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "blit gpu mesh data",
+        );
+        self.clip_buffer = create(
+            INITIAL_CLIPS * size_of::<Clip>() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "blit gpu clips",
+        );
+        self.stop_buffer = create(
+            INITIAL_STOPS * size_of::<GradientStop>() as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            "blit gpu gradient stops",
+        );
+        self.shrink = std::array::from_fn(|_| BufferShrink::default());
+        self.apply_buffer_replacements([true; 6]);
+    }
+
     #[doc(hidden)]
     pub fn batch_count(&self) -> usize {
         self.batches.len()
+    }
+
+    #[doc(hidden)]
+    pub fn image_format(&self, handle: &ImageHandle) -> Option<wgpu::TextureFormat> {
+        self.images.get(handle.id().into()).map(|image| image.format)
+    }
+
+    #[doc(hidden)]
+    pub fn frame_buffer_sizes(&self) -> [u64; 6] {
+        [
+            self.instance_buffer.size(),
+            self.glyph_buffer.size(),
+            self.draw_buffer.size(),
+            self.mesh_buffer.size(),
+            self.clip_buffer.size(),
+            self.stop_buffer.size(),
+        ]
+    }
+
+    /// advances retention one frame without presenting, for hidden or stalled surfaces
+    pub fn advance_idle(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        self.prune_retained();
+        self.age_frame_buffers();
+    }
+
+    /// drops retained transient GPU resources while keeping the renderer usable
+    pub fn release_retained(&mut self) {
+        for renderer in &self.renderers {
+            (renderer.release)(renderer.value);
+        }
+        self.effects = None;
+        self.sources.clear();
+        self.snapshots.clear();
+        self.snapshot_bytes = 0;
+        self.frame_captures.clear();
+        self.instances.clear();
+        self.glyph_instances.clear();
+        self.draws.clear();
+        self.mesh_data.clear();
+        self.clips.clear();
+        self.stops.clear();
+        self.batches.clear();
+        self.calls.clear();
+        self.reset_frame_buffers();
     }
 
     /// clears pending inputs before a new frame

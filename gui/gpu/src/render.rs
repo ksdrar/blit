@@ -82,6 +82,22 @@ pub struct SnapshotRef<'a> {
     pub generation: u64,
 }
 
+/// a framebuffer read region copied for the current command
+///
+/// the view is region-sized and contains the pixels of [`Self::area`] in the
+/// output format, linear and premultiplied. sample framebuffer pixel `p` at
+/// `textureLoad(view, vec2<i32>(p - area.xy), 0)`. bind groups that cache this
+/// view must be rebuilt whenever `generation` changes.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceRef<'a> {
+    /// region-sized ephemeral framebuffer pixels for the current command
+    pub view: &'a wgpu::TextureView,
+    /// framebuffer region copied into the view
+    pub area: PhysicalRect,
+    /// increments whenever the source texture is recreated
+    pub generation: u64,
+}
+
 /// prepares GPU resources and encodes ordered drawing commands
 pub trait Render: Sized + 'static {
     type Input: Compare;
@@ -106,9 +122,10 @@ pub trait Render: Sized + 'static {
     /// prevents batching
     ///
     /// use this for framebuffer reads that only this command needs: the pixels are copied
-    /// into one shared snapshot texture immediately before the command draws, overwriting
-    /// any previous reader's copy, and are sampled through PrepareContext::source. use
-    /// capture() instead when the copy must remain valid for later commands
+    /// into a region-sized source texture immediately before the command draws and are
+    /// sampled through PrepareContext::source_ref. requests with the same dimensions may
+    /// share a texture, so another command in the frame can overwrite it after this command
+    /// has drawn. use capture() instead when the copy must remain valid for later commands
     fn reads(&self, _: &Self::Input, _: PhysicalRect) -> Option<PhysicalRect> {
         None
     }
@@ -129,6 +146,12 @@ pub trait Render: Sized + 'static {
     }
 
     fn finish_frame(&mut self) {}
+
+    /// releases cached resources that have been idle for more than `idle_frames`
+    fn prune(&mut self, _frame: u64, _idle_frames: u32) {}
+
+    /// drops transient GPU resources, for example while a surface is suspended
+    fn release(&mut self) {}
 }
 
 /// resource preparation before any frame commands are submitted
@@ -143,6 +166,7 @@ pub struct PrepareContext<'a> {
     pub(super) renderer: &'a mut Renderer,
     pub(super) list: &'a DisplayList,
     pub(super) reads: Option<PhysicalRect>,
+    pub(super) source: Option<usize>,
 }
 
 impl PrepareContext<'_> {
@@ -161,10 +185,25 @@ impl PrepareContext<'_> {
     pub fn store(&self) -> &FrameStore {
         self.list.store()
     }
-    /// cached snapshot view whose declared pixels are copied immediately before drawing
-    pub fn source(&self) -> Option<&wgpu::TextureView> {
-        self.reads
-            .and_then(|_| self.renderer.effect_source.as_ref().map(|source| &source.source))
+    /// region-sized framebuffer pixels declared by `reads`, copied immediately before
+    /// this command draws
+    ///
+    /// the view only covers this command's declared read region; use `area` to map
+    /// framebuffer coordinates and `generation` to detect a recreated texture. the
+    /// pixels of other commands in the same frame may overwrite the same texture after
+    /// this command has drawn.
+    pub fn source_ref(&self) -> Option<SourceRef<'_>> {
+        let source = self.renderer.sources.get(self.source?)?;
+        Some(SourceRef {
+            view: &source.source,
+            area: self.reads?,
+            generation: source.generation,
+        })
+    }
+
+    /// renderer frame counter for resource retention bookkeeping
+    pub fn frame(&self) -> u64 {
+        self.renderer.frame
     }
     /// retained snapshot view and the region recorded into it this frame, if a capture
     /// for the slot was already recorded earlier in display-list order
@@ -172,6 +211,7 @@ impl PrepareContext<'_> {
     /// bind groups made from the view should live in Prepared state, or if cached in
     /// persistent renderer state must be keyed on SnapshotRef::generation and rebuilt when
     /// the slot texture is recreated after a capture-extent change, idle release, or resize.
+    /// snapshot textures are kept for `RendererConfig::snapshot_idle_frames` frames without use.
     /// pixels are linear premultiplied output-format texels in an area-sized texture; see
     /// SnapshotRef for sampling coordinates. use RenderContext::executed_snapshot for the
     /// capture that actually executed at a consumer's position in display-list order
@@ -229,6 +269,7 @@ impl DrawContext<'_> {
             list: self.list,
             renderer: self.renderer,
             reads: None,
+            source: None,
         };
         let kind = TypeId::of::<R>();
         let index = context
@@ -244,10 +285,10 @@ impl DrawContext<'_> {
         let renderer = context.renderer.renderers[index].value;
         // safety: lookup selects the entry created for R
         let state = unsafe { renderer.cast::<State<R>>().as_mut() };
-        context.reads = state
-            .value
-            .reads(input, bounds)
-            .map(|area| area.intersection(screen).unwrap_or_default());
+        context.reads = state.value.reads(input, bounds).and_then(|area| {
+            let area = area.intersection(screen)?;
+            (area.width > 0 && area.height > 0).then_some(area)
+        });
         let capture = state.value.capture(input, bounds).and_then(|capture| {
             let area = capture.area.intersection(screen).unwrap_or_default();
             (area.width > 0 && area.height > 0).then_some(Capture {
@@ -255,8 +296,11 @@ impl DrawContext<'_> {
                 slot: capture.slot,
             })
         });
-        if context.reads.is_some() {
-            context.renderer.effect_source(context.size);
+        if let Some(reads) = context.reads {
+            let source = context
+                .renderer
+                .source_texture([reads.width as u32, reads.height as u32]);
+            context.source = Some(source);
         }
         if let Some(capture) = capture {
             // record the copy at this command's display-list position, before its draw
@@ -286,6 +330,9 @@ impl DrawContext<'_> {
             context.renderer.uses_effects = true;
         }
         if let Some(value) = state.value.prepare(input, &mut context) {
+            if let Some(source) = context.source {
+                context.renderer.sources[source].last_used = context.renderer.frame;
+            }
             let start = state.prepared.len();
             state.prepared.push(value);
             let previous = context.renderer.batches.last().and_then(|batch| match batch {
@@ -313,6 +360,7 @@ impl DrawContext<'_> {
                     bounds,
                     clip: context.clip,
                     reads: context.reads,
+                    source: context.source,
                 });
                 context.renderer.batches.push(Batch::Custom(call));
             }
@@ -404,6 +452,7 @@ pub(crate) struct Call {
     pub bounds: PhysicalRect,
     pub clip: u32,
     pub reads: Option<PhysicalRect>,
+    pub source: Option<usize>,
 }
 
 pub(crate) struct State<R>
@@ -420,6 +469,8 @@ pub(crate) struct ErasedRenderer {
     pub finish: fn(NonNull<()>),
     pub upload: fn(NonNull<()>, &wgpu::Device, &wgpu::Queue),
     pub render: fn(NonNull<()>, Range<usize>, &mut RenderContext<'_>),
+    pub prune: fn(NonNull<()>, u64, u32),
+    pub release: fn(NonNull<()>),
     drop: fn(NonNull<()>),
 }
 
@@ -449,6 +500,17 @@ impl ErasedRenderer {
                 // safety: registration pairs this callback with its typed state
                 let state = unsafe { value.cast::<State<R>>().as_mut() };
                 state.value.render(&state.prepared[range], context);
+            },
+            prune: |value, frame, idle| {
+                // safety: registration pairs this callback with its typed state
+                let state = unsafe { value.cast::<State<R>>().as_mut() };
+                state.value.prune(frame, idle);
+            },
+            release: |value| {
+                // safety: registration pairs this callback with its typed state
+                let state = unsafe { value.cast::<State<R>>().as_mut() };
+                state.prepared.clear();
+                state.value.release();
             },
             drop: |value| {
                 // safety: new transfers ownership of one boxed state
@@ -556,38 +618,36 @@ impl Renderer {
         self.snapshots[index].as_mut().unwrap()
     }
 
-    pub(super) fn effect_source(&mut self, size: [u32; 2]) -> &EffectSource {
+    pub(super) fn source_texture(&mut self, size: [u32; 2]) -> usize {
+        if let Some(index) = self.sources.iter().position(|source| source.size == size) {
+            return index;
+        }
         let extent = wgpu::Extent3d {
             width: size[0],
             height: size[1],
             depth_or_array_layers: 1,
         };
-        if self
-            .effect_source
-            .as_ref()
-            .is_none_or(|source| source.snapshot.size() != extent)
-        {
-            let snapshot = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("blit gpu source"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.format,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let source = snapshot.create_view(&Default::default());
-            self.effect_source = Some(EffectSource {
-                snapshot,
-                source,
-                last_used: self.frame,
-            });
-        } else if let Some(source) = self.effect_source.as_mut() {
-            source.last_used = self.frame;
-        }
-        self.effect_source.as_ref().unwrap()
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("blit gpu source"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let source = texture.create_view(&Default::default());
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.sources.push(EffectSource {
+            texture,
+            source,
+            size,
+            last_used: self.frame,
+            generation: self.source_generation,
+        });
+        self.sources.len() - 1
     }
 
     pub(super) fn effects(&mut self, size: [u32; 2]) -> &Effects {
@@ -688,12 +748,28 @@ impl Renderer {
                 }
             }
         }
-        if self
-            .effect_source
-            .as_ref()
-            .is_some_and(|source| frame.saturating_sub(source.last_used) > idle)
-        {
-            self.effect_source = None;
+        self.sources
+            .retain(|source| frame.saturating_sub(source.last_used) <= idle);
+        // a frame that uses many distinct read extents must not grow the pool without bound
+        const SOURCE_CACHE_LIMIT: usize = 8;
+        if self.sources.len() > SOURCE_CACHE_LIMIT {
+            let remove_count = self.sources.len() - SOURCE_CACHE_LIMIT;
+            let mut oldest = self
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(index, source)| (source.last_used, index))
+                .collect::<Vec<_>>();
+            oldest.sort_unstable_by_key(|&(last_used, index)| (last_used, index));
+            let mut remove = oldest
+                .iter()
+                .take(remove_count)
+                .map(|&(_, index)| index)
+                .collect::<Vec<_>>();
+            remove.sort_unstable();
+            for index in remove.into_iter().rev() {
+                self.sources.remove(index);
+            }
         }
         if self
             .effects
@@ -701,6 +777,9 @@ impl Renderer {
             .is_some_and(|effect| frame.saturating_sub(effect.last_used) > idle)
         {
             self.effects = None;
+        }
+        for renderer in &self.renderers {
+            (renderer.prune)(renderer.value, frame, self.snapshot_idle_frames);
         }
     }
 }
@@ -735,8 +814,13 @@ mod test {
     fn effect_resources_allocate_lazily_and_prune() {
         let (_, mut renderer) = crate::test::noop_renderer();
         assert!(renderer.effects.is_none());
-        assert!(renderer.effect_source.is_none());
-        assert_eq!(renderer.effect_source([8, 8]).snapshot.size().width, 8);
+        assert!(renderer.sources.is_empty());
+        let first = renderer.source_texture([8, 8]);
+        assert_eq!(renderer.sources[first].texture.size().width, 8);
+        let generation = renderer.sources[first].generation;
+        // reusing the same extent keeps the texture and generation
+        assert_eq!(renderer.source_texture([8, 8]), first);
+        assert_eq!(renderer.sources[first].generation, generation);
         assert!(renderer.effects.is_none());
         assert_eq!(renderer.effects([8, 8]).target.size().width, 8);
         assert!(renderer.effects.as_ref().unwrap().binding.is_none());
@@ -748,7 +832,22 @@ mod test {
         renderer.frame = 3;
         renderer.prune_retained();
         assert!(renderer.effects.is_none());
-        assert!(renderer.effect_source.is_none());
+        assert!(renderer.sources.is_empty());
+        // recreated after pruning gets a fresh generation
+        let recreated = renderer.source_texture([8, 8]);
+        assert_eq!(recreated, 0);
+        assert!(renderer.sources[recreated].generation > generation);
+    }
+
+    #[test]
+    fn source_cache_is_bounded() {
+        let (_, mut renderer) = crate::test::noop_renderer();
+        for size in 1..=12 {
+            renderer.source_texture([size, 1]);
+        }
+        renderer.prune_retained();
+        assert_eq!(renderer.sources.len(), 8);
+        assert!(renderer.sources.iter().all(|source| source.size[0] > 4));
     }
 
     #[test]

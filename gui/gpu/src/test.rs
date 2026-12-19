@@ -1,4 +1,4 @@
-use blit_gui::image::ImageTiling;
+use blit_gui::image::{ImageData, ImageFormat, ImagePixels, ImageTiling};
 
 use super::*;
 use crate::pipeline::FIXED_SHIFT;
@@ -103,6 +103,29 @@ fn pipeline_is_valid() {
         .record(bounds)
         .push(0u8, |input, cx| cx.render::<State<8>>(input));
     renderer.render(&target);
+}
+
+#[test]
+fn create_image_preserves_luma_in_r8_texture() {
+    let (_device, mut renderer) = noop_renderer();
+    let luma = renderer.create_image(ImageData::new(
+        ImagePixels::Static(&[1, 2, 3, 4]),
+        ImageFormat::Luma8,
+        2,
+        2,
+    ));
+    let stored = renderer.images.get(luma.id().into()).unwrap();
+    assert!(stored.luma);
+    assert_eq!(stored.format, wgpu::TextureFormat::R8Unorm);
+    let expanded = renderer.create_image(ImageData::new(
+        ImagePixels::Static(&[1, 2, 3, 4, 5, 6]),
+        ImageFormat::Rgb8,
+        2,
+        1,
+    ));
+    let stored = renderer.images.get(expanded.id().into()).unwrap();
+    assert!(!stored.luma);
+    assert_eq!(stored.format, wgpu::TextureFormat::Rgba8Unorm);
 }
 
 #[test]

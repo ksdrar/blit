@@ -143,9 +143,11 @@ pub struct Effects {
 }
 
 pub struct EffectSource {
-    pub snapshot: wgpu::Texture,
+    pub texture: wgpu::Texture,
     pub source: wgpu::TextureView,
+    pub size: [u32; 2],
     pub last_used: u64,
+    pub generation: u64,
 }
 
 pub enum Batch {
@@ -188,6 +190,8 @@ pub struct StoredImage {
     pub handle: ImageHandle,
     pub filter_bind_group: wgpu::BindGroup,
     pub mask_color: Option<Color>,
+    pub luma: bool,
+    pub format: wgpu::TextureFormat,
     pub texture_origin: [u32; 2],
 }
 
@@ -225,29 +229,91 @@ pub fn image_bind_group(
     })
 }
 
-pub fn grow_buffer<T>(device: &wgpu::Device, buffer: &mut wgpu::Buffer, items: &[T], label: &str) {
-    let item_size = size_of::<T>() as u64;
-    let required_size = items.len() as u64 * item_size;
-    if required_size <= buffer.size() {
-        return;
-    }
+pub(crate) const SHRINK_IDLE_FRAMES: u32 = 60;
+
+fn buffer_limit(device: &wgpu::Device, usage: wgpu::BufferUsages) -> u64 {
     let limits = device.limits();
-    let usage = buffer.usage();
-    let limit = if usage.contains(wgpu::BufferUsages::STORAGE) {
+    if usage.contains(wgpu::BufferUsages::STORAGE) {
         limits.max_buffer_size.min(limits.max_storage_buffer_binding_size)
     } else {
         limits.max_buffer_size
-    };
+    }
+}
+
+pub fn grow_buffer<T>(device: &wgpu::Device, buffer: &mut wgpu::Buffer, items: &[T], label: &str) {
+    let item_size = size_of::<T>() as u64;
+    let required_size = (items.len() as u64)
+        .checked_mul(item_size)
+        .expect("GPU frame data is too large");
+    if required_size <= buffer.size() {
+        return;
+    }
+    let usage = buffer.usage();
+    let limit = buffer_limit(device, usage);
     assert!(required_size <= limit, "GPU frame data exceeds device limits");
+    let size = (items.len() as u64)
+        .next_power_of_two()
+        .saturating_mul(item_size)
+        .min(limit);
     *buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: (items.len() as u64)
-            .next_power_of_two()
-            .saturating_mul(item_size)
-            .min(limit),
+        size,
         usage,
         mapped_at_creation: false,
     });
+}
+
+/// keeps a frame buffer near its large historical size for a while before shrinking back down
+#[derive(Default)]
+pub(crate) struct BufferShrink {
+    idle: u32,
+}
+
+impl BufferShrink {
+    /// grows when needed and shrinks after sustained low utilization; returns true if replaced
+    pub(crate) fn update<T>(
+        &mut self,
+        device: &wgpu::Device,
+        buffer: &mut wgpu::Buffer,
+        items: &[T],
+        min_items: u64,
+        label: &str,
+    ) -> bool {
+        let item_size = size_of::<T>() as u64;
+        let required_size = (items.len() as u64)
+            .checked_mul(item_size)
+            .expect("GPU frame data is too large");
+        let capacity = buffer.size();
+        if required_size > capacity {
+            grow_buffer(device, buffer, items, label);
+            self.idle = 0;
+            return true;
+        }
+        if required_size <= capacity / 4 {
+            self.idle = self.idle.saturating_add(1);
+        } else {
+            self.idle = 0;
+        }
+        if self.idle < SHRINK_IDLE_FRAMES {
+            return false;
+        }
+        let min_size = min_items.saturating_mul(item_size);
+        let target_items = (items.len() as u64).max(1).next_power_of_two().max(min_items);
+        let target_size = target_items.saturating_mul(item_size).min(capacity).max(min_size);
+        let limit = buffer_limit(device, buffer.usage());
+        if target_size >= capacity || target_size.saturating_mul(2) > capacity || target_size > limit {
+            self.idle = 0;
+            return false;
+        }
+        *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: target_size,
+            usage: buffer.usage(),
+            mapped_at_creation: false,
+        });
+        self.idle = 0;
+        true
+    }
 }
 
 pub fn data_bind_group(
@@ -378,4 +444,51 @@ pub mod image_flag {
     pub const BILINEAR: u32 = 4;
     pub const MASK: u32 = 8;
     pub const COLORIZE: u32 = 16;
+    pub const LUMA: u32 = 32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_shrink_requires_sustained_low_utilization() {
+        let (device, _) = crate::test::noop_renderer();
+        let mut shrink = BufferShrink::default();
+        let mut buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test shrink buffer"),
+            size: 16 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let heavy = vec![0u32; 100];
+        let light = [7u32];
+        assert!(shrink.update(&device, &mut buffer, &heavy, 16, "test"));
+        assert_eq!(buffer.size(), 128 * 4);
+        for _ in 0..SHRINK_IDLE_FRAMES - 1 {
+            assert!(!shrink.update(&device, &mut buffer, &light, 16, "test"));
+        }
+        assert!(shrink.update(&device, &mut buffer, &light, 16, "test"));
+        assert_eq!(buffer.size(), 16 * 4);
+    }
+
+    #[test]
+    fn buffer_shrink_does_not_thrash_on_alternating_frames() {
+        let (device, _) = crate::test::noop_renderer();
+        let mut shrink = BufferShrink::default();
+        let mut buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test shrink buffer"),
+            size: 16 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let heavy = vec![0u32; 100];
+        let light = [7u32];
+        assert!(shrink.update(&device, &mut buffer, &heavy, 16, "test"));
+        for _ in 0..SHRINK_IDLE_FRAMES * 2 {
+            assert!(!shrink.update(&device, &mut buffer, &heavy, 16, "test"));
+            assert!(!shrink.update(&device, &mut buffer, &light, 16, "test"));
+        }
+        assert_eq!(buffer.size(), 128 * 4);
+    }
 }

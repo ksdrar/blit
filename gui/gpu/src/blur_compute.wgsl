@@ -7,7 +7,8 @@ struct ComputeParams {
     line_offset: i32,
     clamp_start: i32,
     clamp_end: i32,
-    padding: vec4<u32>,
+    source_origin: vec2<i32>,
+    padding: vec2<u32>,
 }
 
 @group(0) @binding(0) var<uniform> params: ComputeParams;
@@ -25,11 +26,11 @@ fn line_coord(along: i32, perpendicular: i32) -> vec2<i32> {
 
 fn backward_sample(along: i32, line: i32) -> vec4<f32> {
     let clamped = clamp(along, params.clamp_start, params.clamp_end);
-    return textureLoad(source, line_coord(clamped, line + params.line_offset), 0);
+    return textureLoad(source, line_coord(clamped, line + params.line_offset) - params.source_origin, 0);
 }
 
 fn forward_sample(along: i32, line: i32) -> vec4<f32> {
-    return textureLoad(source, line_coord(along, line), 0);
+    return textureLoad(source, line_coord(along, line) - params.source_origin, 0);
 }
 
 fn store(along: u32, line: u32, value: vec4<f32>) {

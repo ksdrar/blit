@@ -278,6 +278,7 @@ impl<A: Application> Core<A> {
             self.render_deferred = true;
             self.retry_at = None;
             self.cancel_inputs();
+            self.context.as_mut().graphics.release_retained();
             Ok(())
         } else {
             self.resize(self.host.physical_size())
@@ -494,6 +495,7 @@ impl<A: Application> Core<A> {
         let quit = self.context.as_mut().quit;
         let physical = self.host.physical_size();
         if !quit && (physical.width == 0 || physical.height == 0) {
+            self.context.as_mut().graphics.advance_idle();
             return Ok(Flow::Continue);
         }
         let scale = self.scale().max(f32::EPSILON);
@@ -506,6 +508,7 @@ impl<A: Application> Core<A> {
         // the renderer's display list is empty between hidden frames
         self.tree.paint(&mut self.context, |_, _, _| {}, |_| {});
         self.context.as_mut().graphics.reset_frame();
+        self.context.as_mut().graphics.advance_idle();
         self.context.as_mut().profiler.cancel_frame();
         Ok(Flow::Continue)
     }
@@ -582,6 +585,7 @@ impl<A: Application> Core<A> {
         let size = self.host.physical_size();
         let can_render = !self.suspended && !self.occluded && size.width > 0 && size.height > 0;
         if !can_render && !self.context.as_mut().quit {
+            self.context.as_mut().graphics.advance_idle();
             self.render_deferred = true;
             self.retry_at = None;
             return Ok(Flow::Continue);
@@ -638,6 +642,7 @@ impl<A: Application> Core<A> {
         } else {
             self.built_unpresented = true;
             self.context.as_mut().profiler.cancel_frame();
+            self.context.as_mut().graphics.advance_idle();
             self.retry_at = self.retries_presents().then(|| Instant::now() + PRESENT_RETRY);
             self.tree.request_frame();
         }
