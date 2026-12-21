@@ -1,6 +1,6 @@
-use blit::{Axis, Container, LayoutCx, Scalar, Scope, Size, Ui, input::CursorIcon};
+use blit::{Axis, Container, Context, LayoutCx, Scalar, Scope, Size, Ui, input::CursorIcon};
 
-use crate::{Context, interact};
+use crate::interact;
 
 blit::builder! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn grips_request_edge_cursors() {
-        let mut tree = Tree::<TestContext>::default();
+        let mut tree = Tree::<TestContext>::new(blit::Size::uniform(200.0));
         let mut state = ResizeState::default();
         let mut next = |input| {
             step(&mut tree, input, |ui: Ui<'_, TestContext>| {

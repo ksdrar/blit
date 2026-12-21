@@ -26,8 +26,8 @@ pub struct View {
 impl View {
     pub fn build(&mut self, ui: Ui<'_>) {
         let mut stage = ui.layout(());
-        stage.clip();
-        stage.insert(Rectangle::new().background(colors::TRACK));
+        stage.clip_rounded(sz::RADIUS_PANEL);
+        stage.insert(Rectangle::new().background(colors::TRACK).radius(sz::RADIUS_PANEL));
         let phase = self.dock.build(
             stage.child().ui(),
             &[("custom shader", 0), (knot::View::TITLE, 1), (tiles::View::TITLE, 2)],
@@ -70,12 +70,16 @@ impl View {
                 .pad(sz::LG);
             panel.clip();
             panel.insert(BackdropBlur::new(8.0));
-            panel.insert(Rectangle::new().border(Border::new(1.0, colors::TEXT_DIM)));
+            panel.insert(Rectangle::new().border(Border::new(sz::BORDER, colors::TEXT_DIM)));
             panel
                 .child()
                 .insert(Text::new("8px backdrop blur").style(TextStyle::new().size(sz::SM).color(colors::TEXT)));
         }
-        stage.insert(Rectangle::new().border(Border::new(1.0, colors::BORDER)));
+        stage.insert(
+            Rectangle::new()
+                .border(Border::new(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0)))
+                .radius(sz::RADIUS_PANEL),
+        );
     }
 }
 

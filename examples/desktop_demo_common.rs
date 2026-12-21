@@ -9,7 +9,7 @@ use blit_gui::{
     color::Color,
     mesh::{Mesh, MeshVertex},
     rectangle::Rectangle,
-    style::{Border, BorderRadius, GradientStop, LinearGradient},
+    style::{Border, GradientStop, LinearGradient},
     text::{
         FontId, FontStyle, HorizontalAlign, RichText, Span, SpanStyle, Text, TextOptions, TextOverflow, TextStyle,
         TextWrap, VerticalAlign,
@@ -47,12 +47,12 @@ pub fn text_backend() -> blit_text_parley::Backend {
     families.push(FontFamilyName::named("Apple Color Emoji"));
     text.font(FontId::default(), families)
 }
-
 #[cfg(not(feature = "wgpu"))]
 pub type DesktopContext = blit_desktop::DesktopContext<cpu::Backend>;
 #[cfg(feature = "wgpu")]
 pub type DesktopContext = blit_desktop::DesktopContext<wgpu::Backend>;
 type Ui<'a> = blit::Ui<'a, DesktopContext>;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
     #[default]
@@ -123,7 +123,7 @@ impl Application for App {
                 .child()
                 .layout(flex::row().gap(sz::XS).align(Align::Center))
                 .pad(sz::XXS);
-            header.insert(panel(colors::SURFACE));
+            header.insert(panel());
             select(
                 header.child().ui(),
                 &mut self.page,
@@ -138,24 +138,35 @@ impl Application for App {
                 draw_button,
             );
             header.child().item(flex::item().grow()).insert(());
-            let mut popover = Popover::new(&mut self.settings)
+            let settings_id = {
+                let mut trigger = header.child().ui();
+                let id = trigger.id();
+                let press = trigger.interact(interact::press());
+                if press.hovered {
+                    self.settings = true;
+                }
+                draw_button(trigger, "settings", self.settings, press);
+                id
+            };
+            if let Some(ui) = Popover::new(&mut self.settings, settings_id)
                 .target_anchor(Anchor::BottomRight)
                 .child_anchor(Anchor::TopRight)
                 .y(sz::XXS)
-                .open_on_hover(true)
                 .close(PopoverClose::Exit)
-                .begin(header.child().ui());
+                .begin(header.child().ui())
             {
-                let trigger = popover.trigger();
-                draw_button(trigger.ui, "settings", trigger.open, trigger.press);
-            }
-            if let Some(ui) = popover.content() {
                 let mut popup = ui.layout(flex::column().gap(sz::SM)).pad(sz::MD);
                 popup.insert(
+                    blit_gui::shadow::Shadow::new(Color::rgba(0, 0, 0, 96))
+                        .radius(sz::RADIUS_PANEL)
+                        .offset(blit::LogicalPoint::new(0.0, 4.0))
+                        .blur(12.0),
+                );
+                popup.insert(
                     Rectangle::new()
-                        .background(colors::SURFACE)
-                        .border(Border::new(sz::BORDER, colors::ACCENT))
-                        .radius(sz::XS),
+                        .background(LinearGradient::new(&colors::SURFACE_RAISED).angle(90.0))
+                        .border(Border::new(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0)))
+                        .radius(sz::RADIUS_PANEL),
                 );
                 if button(popup.child().ui(), "Show performance", self.show_performance) {
                     self.show_performance = !self.show_performance;
@@ -177,59 +188,80 @@ impl Application for App {
         }
         root.context_mut().profiler.set_enabled(self.show_performance);
         if self.show_performance {
-            let border = Border::new(1.0, colors::BORDER);
-            let radius = BorderRadius::all(2.0);
-            let text_style = TextStyle::new().size(14.0);
-            let mut popover = Popover::new(&mut self.performance)
-                .target_anchor(Anchor::TopRight)
-                .child_anchor(Anchor::BottomRight)
-                .y(-8.0)
-                .close(PopoverClose::Manual)
-                .begin(
-                    root.child().place(
-                        blit::Id::ROOT,
-                        absolute::place()
-                            .target_anchor(Anchor::BottomRight)
-                            .child_anchor(Anchor::BottomRight)
-                            .x(-sz::LG)
-                            .y(-sz::LG),
-                    ),
+            let text_style = TextStyle::new().size(sz::SM);
+            let badge_id = {
+                let mut trigger = root.child().place(
+                    blit::Id::ROOT,
+                    absolute::place()
+                        .target_anchor(Anchor::BottomRight)
+                        .child_anchor(Anchor::BottomRight)
+                        .x(-sz::LG)
+                        .y(-sz::LG),
                 );
-            {
-                let trigger = popover.trigger();
-                let fps = trigger.ui.context().profiler.fps();
-                let latest = trigger.ui.context().profiler.total().latest;
+                let id = trigger.id();
+                let press = trigger.interact(interact::press());
+                if press.activated {
+                    self.performance = !self.performance;
+                }
+                let fps = trigger.context().profiler.fps();
+                let latest = trigger.context().profiler.total().latest;
                 let mut badge = trigger
-                    .ui
-                    .layout(flex::row().gap(8.0).align(Align::Center))
-                    .pad(Sides::xy(12.0, 8.0));
+                    .layout(flex::row().gap(sz::XS).align(Align::Center))
+                    .pad(Sides::xy(sz::SM, sz::XS));
+                badge.insert(
+                    blit_gui::shadow::Shadow::new(Color::rgba(0, 0, 0, 96))
+                        .radius(sz::RADIUS_INNER)
+                        .offset(blit::LogicalPoint::new(0.0, 3.0))
+                        .blur(10.0),
+                );
+                let fill = if press.hovered || self.performance {
+                    &colors::BUTTON_HOVER
+                } else {
+                    &colors::BUTTON
+                };
+                let border = if self.performance {
+                    Border::new(sz::BORDER, colors::ACCENT)
+                } else {
+                    Border::new(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0))
+                };
                 badge.insert(
                     Rectangle::new()
-                        .background(if trigger.press.hovered || trigger.open {
-                            colors::CANVAS
-                        } else {
-                            colors::SURFACE_HIGH
-                        })
+                        .background(LinearGradient::new(fill).angle(if press.active { 270.0 } else { 90.0 }))
                         .border(border)
-                        .radius(radius),
+                        .radius(sz::RADIUS_INNER),
                 );
                 badge
                     .child()
-                    .item(flex::item().width(8.0).height(8.0))
-                    .insert(Rectangle::new().background(colors::ACCENT).radius(4.0));
+                    .item(flex::item().width(6.0).height(6.0))
+                    .insert(Rectangle::new().background(colors::ACCENT).radius(3.0));
                 let scratch = badge.scratch();
                 let fps = fps.map(|fps| scratch.fmt(format_args!("{fps:03.0}")));
-                let total = latest.map(|total| scratch.fmt(format_args!("{:6.2}", total.as_secs_f64() * 1000.0)));
+                let total = latest.map(|total| scratch.fmt(format_args!("{:5.2}", total.as_secs_f64() * 1000.0)));
                 badge.child().insert(
-                    Text::new(format_args!(
-                        "FPS {} | {} ms",
-                        fps.as_deref().unwrap_or("---"),
-                        total.as_deref().unwrap_or("    --"),
-                    ))
-                    .style(text_style.color(colors::TEXT)),
+                    Text::new(fps.as_deref().unwrap_or("---")).style(text_style.weight(600).color(colors::TEXT)),
                 );
-            }
-            if let Some(ui) = popover.content() {
+                badge
+                    .child()
+                    .insert(Text::new("fps").style(text_style.color(colors::TEXT_DIM)));
+                badge
+                    .child()
+                    .item(flex::item().width(1.0).height(12.0))
+                    .insert(Rectangle::new().background(LinearGradient::new(&colors::RIM).angle(90.0)));
+                badge.child().insert(
+                    Text::new(total.as_deref().unwrap_or("   --")).style(text_style.weight(600).color(colors::TEXT)),
+                );
+                badge
+                    .child()
+                    .insert(Text::new("ms").style(text_style.color(colors::TEXT_DIM)));
+                id
+            };
+            if let Some(ui) = Popover::new(&mut self.performance, badge_id)
+                .target_anchor(Anchor::TopRight)
+                .child_anchor(Anchor::BottomRight)
+                .y(-sz::XS)
+                .close(PopoverClose::Manual)
+                .begin(root.child().ui())
+            {
                 let dim = text_style.color(colors::TEXT_DIM);
                 let bright = text_style.color(colors::TEXT);
                 let right = TextOptions::new().horizontal_align(HorizontalAlign::Right);
@@ -243,20 +275,19 @@ impl Application for App {
                 );
                 let scale = bars.iter().copied().fold(33.4_f32, f32::max);
 
-                let mut panel = ui.layout(flex::column().gap(8.0)).pad(Sides::all(12.0));
-                panel.insert(
-                    Rectangle::new()
-                        .background(colors::SURFACE_HIGH)
-                        .border(border)
-                        .radius(radius),
+                let mut popup = ui.layout(flex::column().gap(sz::SM)).pad(sz::MD);
+                popup.insert(
+                    blit_gui::shadow::Shadow::new(Color::rgba(0, 0, 0, 112))
+                        .radius(sz::RADIUS_PANEL)
+                        .offset(blit::LogicalPoint::new(0.0, 4.0))
+                        .blur(14.0),
                 );
+                popup.insert(panel());
 
                 {
-                    let mut table = panel.child().layout(grid::new(3).column_gap(18.0).row_gap(4.0));
+                    let mut table = popup.child().layout(grid::new(3).column_gap(18.0).row_gap(4.0));
                     table.child().insert(Text::new("stage").style(dim));
-                    table
-                        .child()
-                        .insert(Text::new("average (ms)").style(bright).options(right));
+                    table.child().insert(Text::new("avg (ms)").style(bright).options(right));
                     table.child().insert(Text::new("p99 (ms)").style(bright).options(right));
                     for index in 0..=table.context().profiler.stages().len() {
                         let (name, stats) = match index {
@@ -281,7 +312,7 @@ impl Application for App {
                     }
                 }
 
-                let mut chart = panel.child().layout(flex::row().gap(8.0));
+                let mut chart = popup.child().layout(flex::row().gap(sz::XS));
                 {
                     let mut axis = chart
                         .child()
@@ -295,12 +326,14 @@ impl Application for App {
                 let mut graph = chart
                     .child()
                     .item(flex::item().width(300.0).height(100.0))
-                    .layout(flex::row().align(Align::End));
-                graph.insert(Rectangle::new().background(colors::CANVAS));
+                    .layout(flex::row().align(Align::End))
+                    .pad(sz::BORDER);
+                graph.clip_rounded(sz::RADIUS_INNER);
+                graph.insert(well());
                 for &millis in &*bars {
                     graph
                         .child()
-                        .item(flex::item().width(Sizing::grow()).height(100.0 * millis / scale))
+                        .item(flex::item().width(Sizing::grow()).height(98.0 * millis / scale))
                         .insert(Rectangle::new().background(colors::ACCENT));
                 }
             }
@@ -328,34 +361,58 @@ impl Default for DragPage {
 impl DragPage {
     fn build(&mut self, ui: Ui<'_>) {
         let mut body = ui.layout(flex::column()).pad(sz::LG);
-        body.insert(panel(colors::SURFACE));
+        body.insert(panel());
         board(
             body.child().item(flex::item().grow()).ui(),
             &mut self.columns,
             56.0,
             sz::SM,
-            |column, _| column.insert(panel(colors::CANVAS)),
+            |column, name| {
+                column.insert(well());
+                column
+                    .child()
+                    .insert(Text::new(name).style(TextStyle::new().size(sz::SM).color(colors::TEXT_MUTED)));
+            },
             |mut ui: Ui<'_>, card, dragging| {
                 let Some(card) = card else {
                     ui.insert(
                         Rectangle::new()
                             .border(Border::new(sz::BORDER, colors::CANVAS_BORDER))
-                            .radius(sz::XS),
+                            .radius(sz::RADIUS_INNER),
                     );
                     return;
                 };
-                let mut ui = ui.layout(flex::row().align(Align::Center)).pad(Sides::xy(sz::SM, 0.0));
+                let accent = colors::ITEMS[card as usize % colors::ITEMS.len()];
+                let mix = |a: Color, b: Color, t: f32| {
+                    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+                    Color::rgb(ch(a.red, b.red), ch(a.green, b.green), ch(a.blue, b.blue))
+                };
+                let lift = if dragging { 1.0 } else { 0.0 };
+                let base = mix(colors::SURFACE, accent, 0.18 + lift * 0.12);
+                let fill = [
+                    GradientStop::new(0.0, mix(base, Color::WHITE, 0.08 + lift * 0.06)),
+                    GradientStop::new(0.22, base),
+                    GradientStop::new(1.0, mix(base, colors::BACKGROUND, 0.28)),
+                ];
+                let border = if dragging {
+                    Border::new(sz::BORDER, colors::ACCENT)
+                } else {
+                    Border::new(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0))
+                };
+                let mut ui = ui
+                    .layout(flex::row().gap(sz::SM).align(Align::Center))
+                    .pad(Sides::xy(sz::SM, 0.0));
                 ui.insert(
                     Rectangle::new()
-                        .background(colors::ITEMS[card as usize % colors::ITEMS.len()])
-                        .border(Border::new(
-                            sz::BORDER,
-                            if dragging { Color::WHITE } else { colors::BORDER },
-                        ))
-                        .radius(sz::XS),
+                        .background(LinearGradient::new(&fill).angle(90.0))
+                        .border(border)
+                        .radius(sz::RADIUS_INNER),
                 );
+                ui.child()
+                    .item(flex::item().width(sz::XXS).height(sz::MD))
+                    .insert(Rectangle::new().background(accent).radius(1.0));
                 ui.child().insert(
-                    Text::new(format_args!("card {card}")).style(TextStyle::new().size(sz::MD).color(Color::WHITE)),
+                    Text::new(format_args!("card {card}")).style(TextStyle::new().size(sz::MD).color(colors::TEXT)),
                 );
             },
         );
@@ -437,7 +494,7 @@ impl TextPage {
         let mut panes = split(ui, &mut self.split);
         {
             let mut sidebar = panes.first().layout(flex::column().gap(sz::XS)).pad(sz::LG);
-            sidebar.insert(panel(colors::SURFACE));
+            sidebar.insert(panel());
             sidebar
                 .child()
                 .insert(Text::new("PARAMETERS").style(TextStyle::new().size(sz::MD).color(colors::ACCENT)));
@@ -497,7 +554,7 @@ impl TextPage {
             .second()
             .layout(flex::column().gap(sz::SM).align(Align::Stretch))
             .pad(sz::LG);
-        preview.insert(panel(colors::SURFACE));
+        preview.insert(panel());
         preview
             .child()
             .insert(Text::new("TEXT").style(TextStyle::new().size(sz::MD).color(colors::ACCENT)));
@@ -522,7 +579,7 @@ impl TextPage {
                 Rectangle::new()
                     .background(LinearGradient::new(&colors::INPUT).angle(90.0))
                     .border(border)
-                    .radius(6.0),
+                    .radius(sz::RADIUS_INNER),
             );
             TextInput::new(state)
                 .multiline(multiline)
@@ -544,7 +601,7 @@ impl TextPage {
             .layout(flex::column())
             .pad(sz::SM);
         viewport.clip();
-        viewport.insert(Rectangle::new().background(colors::TRACK).radius(sz::XS));
+        viewport.insert(well());
         let mut paragraph = resize_box(viewport.child().ui(), &mut self.resize)
             .layout(())
             .pad(sz::LG);
@@ -553,7 +610,7 @@ impl TextPage {
             Rectangle::new()
                 .background(colors::CANVAS)
                 .border(Border::new(sz::BORDER, colors::CANVAS_BORDER))
-                .radius(sz::XS),
+                .radius(sz::RADIUS_INNER),
         );
         paragraph.child().insert(
             RichText::new(&self.text, &self.spans)
@@ -591,7 +648,7 @@ impl LayoutPage {
         let mut panes = split(ui, &mut self.split);
         {
             let mut sidebar = panes.first().layout(flex::column().gap(sz::XS)).pad(sz::LG);
-            sidebar.insert(panel(colors::SURFACE));
+            sidebar.insert(panel());
             sidebar
                 .child()
                 .insert(Text::new("PARAMETERS").style(TextStyle::new().size(sz::MD).color(colors::ACCENT)));
@@ -679,7 +736,7 @@ impl LayoutPage {
             );
         }
         let mut preview = panes.second().layout(flex::column().gap(sz::SM)).pad(sz::LG);
-        preview.insert(panel(colors::SURFACE));
+        preview.insert(panel());
         preview
             .child()
             .insert(Text::new("LIVE VIEW").style(TextStyle::new().size(sz::MD).color(colors::ACCENT)));
@@ -689,7 +746,7 @@ impl LayoutPage {
             .layout(flex::column())
             .pad(sz::SM);
         viewport.clip();
-        viewport.insert(Rectangle::new().background(colors::TRACK).radius(sz::XS));
+        viewport.insert(well());
         canvas_view(resize_box(viewport.child().ui(), &mut self.resize), self.canvas, unit);
     }
 }
@@ -718,7 +775,7 @@ impl ScrollPage {
             let (current, offset) = self.demo.list.position();
             let (far_target, far_label) = self.demo.far_target();
             let mut sidebar = panes.first().layout(flex::column().gap(sz::XS)).pad(sz::LG);
-            sidebar.insert(panel(colors::SURFACE));
+            sidebar.insert(panel());
             sidebar
                 .child()
                 .insert(Text::new("SCROLL").style(TextStyle::new().size(sz::MD).color(colors::ACCENT)));
@@ -783,13 +840,22 @@ impl ScrollPage {
                     .style(TextStyle::new().size(sz::SM).color(colors::TEXT_DIM)),
             );
         }
-        let mut frame = panes.second().layout(flex::column()).pad(sz::BORDER);
-        frame.clip_rounded(2.0);
-        frame.insert(panel(colors::BACKGROUND));
+        let mut preview = panes.second().layout(flex::column().gap(sz::SM)).pad(sz::LG);
+        preview.insert(panel());
+        preview
+            .child()
+            .insert(Text::new("LIST").style(TextStyle::new().size(sz::MD).color(colors::ACCENT)));
+        let mut frame = preview
+            .child()
+            .item(flex::item().grow())
+            .layout(flex::column())
+            .pad(sz::BORDER);
+        frame.clip_rounded(sz::RADIUS_INNER);
+        frame.insert(well());
         let horizontal = self.demo.axis == Axis::Horizontal;
         let animation = self.demo.animation();
         let mut inner = frame.child().item(flex::item().grow()).layout(());
-        inner.clip_rounded(1.0);
+        inner.clip_rounded(sz::RADIUS_INNER - sz::BORDER);
         let mut rows = ScrollList::new(&mut self.demo.list)
             .axis(self.demo.axis)
             .count(self.demo.count)
@@ -809,7 +875,7 @@ impl ScrollPage {
                     .item(flex::item().grow())
                     .layout(flex::column().gap(sz::XS).align(Align::Center).justify(Justify::Center))
                     .pad(sz::SM);
-                card.insert(panel(colors::SURFACE));
+                card.insert(panel());
                 card.child()
                     .item(flex::item().width(sz::XL).height(sz::XXS))
                     .insert(Rectangle::new().background(accent).radius(2.0));
@@ -917,7 +983,7 @@ fn draw_button<'a>(ui: Ui<'_>, label: impl Into<StrSource<'a>>, selected: bool, 
         &colors::BUTTON
     };
     let border = if selected {
-        Border::new(sz::BORDER, colors::ACCENT)
+        Border::new(sz::BORDER, LinearGradient::new(&colors::RIM_SELECTED).angle(90.0))
     } else {
         Border::new(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0))
     };
@@ -928,7 +994,7 @@ fn draw_button<'a>(ui: Ui<'_>, label: impl Into<StrSource<'a>>, selected: bool, 
         Rectangle::new()
             .background(LinearGradient::new(stops).angle(if press.active { 270.0 } else { 90.0 }))
             .border(border)
-            .radius(4.0),
+            .radius(sz::RADIUS_CONTROL),
     );
     button
         .child()
@@ -959,7 +1025,7 @@ fn canvas_view(mut ui: Ui<'_>, config: CanvasConfig, unit: Size<f32>) {
     let background = Rectangle::new()
         .background(colors::CANVAS)
         .border(Border::new(sz::BORDER_STRONG, colors::CANVAS_BORDER))
-        .radius(sz::XS);
+        .radius(sz::RADIUS_INNER);
     // items keep one key across layouts so they animate between them
     let items = ui.scope();
     let padding = config.padding(unit);
@@ -1112,7 +1178,9 @@ fn scroll_area<'a>(ui: Ui<'a>, state: &mut ScrollState) -> Ui<'a> {
         .minimum_thumb_extent(sz::XXL)
         .floating(true)
         .begin(ui);
-    scrollbar(view.scrollbar());
+    if let Some(bar) = view.scrollbar() {
+        scrollbar(bar);
+    }
     view.content()
 }
 
@@ -1123,17 +1191,31 @@ fn scrollbar(mut bar: ScrollBar<'_, DesktopContext>) {
     thumb.child().insert(Rectangle::new().background(color).radius(3.0));
 }
 
-fn panel(background: Color) -> Rectangle<'static> {
+fn panel() -> Rectangle<'static> {
     Rectangle::new()
-        .background(background)
+        .background(LinearGradient::new(&colors::SURFACE_RAISED).angle(90.0))
         .border(Border::new(sz::BORDER, LinearGradient::new(&colors::RIM).angle(90.0)))
-        .radius(2.0)
+        .radius(sz::RADIUS_PANEL)
+}
+
+fn well() -> Rectangle<'static> {
+    Rectangle::new()
+        .background(LinearGradient::new(&colors::WELL_RECESSED).angle(90.0))
+        .border(Border::new(
+            sz::BORDER,
+            LinearGradient::new(&colors::RIM_INSET).angle(90.0),
+        ))
+        .radius(sz::RADIUS_INNER)
 }
 
 mod sz {
 
     pub const BORDER: f32 = 1.0;
     pub const BORDER_STRONG: f32 = 2.0;
+
+    pub const RADIUS_CONTROL: f32 = 4.0;
+    pub const RADIUS_INNER: f32 = 6.0;
+    pub const RADIUS_PANEL: f32 = 8.0;
 
     pub const XXS: f32 = 4.0;
     pub const XS: f32 = 8.0;
@@ -1157,7 +1239,6 @@ mod colors {
 
     pub const BACKGROUND: Color = Color::rgb(16, 19, 22);
     pub const SURFACE: Color = Color::rgb(24, 28, 32);
-    pub const SURFACE_HIGH: Color = Color::rgb(41, 47, 52);
     pub const TRACK: Color = Color::rgb(19, 22, 25);
     pub const CANVAS: Color = Color::rgb(30, 35, 39);
     pub const CANVAS_BORDER: Color = Color::rgb(86, 94, 99);
@@ -1169,25 +1250,48 @@ mod colors {
     pub const TEXT_DIM: Color = Color::rgb(116, 128, 135);
     pub const ACCENT: Color = Color::rgb(226, 184, 107);
     pub const ACCENT_DARK: Color = Color::rgb(112, 88, 49);
-    pub const BUTTON: [GradientStop; 2] = [
-        GradientStop::new(0.0, Color::rgb(39, 45, 50)),
-        GradientStop::new(1.0, Color::rgb(26, 30, 34)),
+    pub const SURFACE_RAISED: [GradientStop; 3] = [
+        GradientStop::new(0.0, Color::rgb(31, 36, 41)),
+        GradientStop::new(0.18, Color::rgb(26, 30, 35)),
+        GradientStop::new(1.0, Color::rgb(22, 26, 30)),
+    ];
+    pub const WELL_RECESSED: [GradientStop; 2] = [
+        GradientStop::new(0.0, Color::rgb(17, 20, 23)),
+        GradientStop::new(1.0, Color::rgb(21, 25, 29)),
+    ];
+    pub const BUTTON: [GradientStop; 3] = [
+        GradientStop::new(0.0, Color::rgb(48, 56, 62)),
+        GradientStop::new(0.5, Color::rgb(33, 39, 44)),
+        GradientStop::new(1.0, Color::rgb(22, 26, 30)),
     ];
     pub const INPUT: [GradientStop; 2] = [
         GradientStop::new(0.0, Color::rgb(48, 54, 59)),
         GradientStop::new(1.0, Color::rgb(40, 46, 51)),
     ];
-    pub const BUTTON_HOVER: [GradientStop; 2] = [
-        GradientStop::new(0.0, Color::rgb(51, 59, 65)),
-        GradientStop::new(1.0, Color::rgb(36, 42, 47)),
+    pub const BUTTON_HOVER: [GradientStop; 3] = [
+        GradientStop::new(0.0, Color::rgb(62, 72, 80)),
+        GradientStop::new(0.5, Color::rgb(44, 52, 58)),
+        GradientStop::new(1.0, Color::rgb(31, 36, 42)),
     ];
-    pub const BUTTON_SELECTED: [GradientStop; 2] = [
-        GradientStop::new(0.0, Color::rgb(237, 199, 131)),
-        GradientStop::new(1.0, Color::rgb(197, 153, 80)),
+    pub const BUTTON_SELECTED: [GradientStop; 3] = [
+        GradientStop::new(0.0, Color::rgb(246, 212, 148)),
+        GradientStop::new(0.5, Color::rgb(224, 180, 104)),
+        GradientStop::new(1.0, Color::rgb(176, 132, 64)),
     ];
-    pub const RIM: [GradientStop; 2] = [
-        GradientStop::new(0.0, Color::rgb(78, 88, 95)),
-        GradientStop::new(1.0, Color::rgb(37, 44, 49)),
+    pub const RIM: [GradientStop; 3] = [
+        GradientStop::new(0.0, Color::rgb(96, 108, 116)),
+        GradientStop::new(0.16, Color::rgb(58, 66, 72)),
+        GradientStop::new(1.0, Color::rgb(34, 40, 45)),
+    ];
+    pub const RIM_SELECTED: [GradientStop; 3] = [
+        GradientStop::new(0.0, Color::rgb(252, 232, 186)),
+        GradientStop::new(0.2, Color::rgb(226, 184, 107)),
+        GradientStop::new(1.0, Color::rgb(154, 116, 56)),
+    ];
+    pub const RIM_INSET: [GradientStop; 3] = [
+        GradientStop::new(0.0, Color::rgb(12, 14, 17)),
+        GradientStop::new(0.84, Color::rgb(38, 44, 50)),
+        GradientStop::new(1.0, Color::rgb(66, 75, 82)),
     ];
     pub const ITEMS: [Color; 10] = [
         Color::rgb(181, 145, 86),

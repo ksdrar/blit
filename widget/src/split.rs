@@ -1,6 +1,6 @@
-use blit::{Axis, Container, LayoutCx, Scalar, Scope, Ui, input::CursorIcon};
+use blit::{Axis, Container, Context, LayoutCx, Scalar, Scope, Ui, input::CursorIcon};
 
-use crate::{Context, interact};
+use crate::interact;
 
 blit::builder! {
     pub struct Split<'a, T: Scalar> {
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn divider_requests_a_resize_cursor() {
-        let mut tree = Tree::<TestContext>::default();
+        let mut tree = Tree::<TestContext>::new(blit::Size::uniform(200.0));
         let mut state = SplitState::default();
         let mut next = |input| {
             step(&mut tree, input, |ui: Ui<'_, TestContext>| {

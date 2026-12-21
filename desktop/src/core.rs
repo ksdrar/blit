@@ -4,7 +4,7 @@ use std::{
 };
 
 use blit::{
-    FrameInfo, LogicalPoint, Size, Tree,
+    LogicalPoint, Size, Slop, Tree,
     input::{Input, Key, Modifiers},
 };
 use blit_executor::LocalExecutor;
@@ -118,13 +118,19 @@ impl<A: Application> Core<A> {
             stages
         };
         context.as_mut().graphics.resume(host.clone())?;
+        let scale = host.scale_factor() as f32;
+        let mut tree = Tree::new(Size::new(
+            size.width as f32 / scale.max(f32::EPSILON),
+            size.height as f32 / scale.max(f32::EPSILON),
+        ));
+        tree.set_slop(Slop::new().touch(6.0).mouse(2.0));
         let mut core = Self {
             app,
             executor,
             host,
             context,
             stages,
-            tree: Tree::default(),
+            tree,
             waker: input.inner.clone(),
             inputs: Vec::new(),
             modifiers: Modifiers::NONE,
@@ -446,7 +452,11 @@ impl<A: Application> Core<A> {
 
     /// builds and lays out the tree for the queued inputs, then services a paste request;
     /// the profiler frame is left open for the caller to paint (or cancel) presentations
-    fn build(&mut self, info: FrameInfo<f32>) -> Flow {
+    fn build(&mut self) -> Flow {
+        let scale = self.scale().max(f32::EPSILON);
+        let physical = self.host.physical_size();
+        self.tree
+            .set_size(Size::new(physical.width as f32 / scale, physical.height as f32 / scale));
         let time = self.started_at.elapsed();
         let no_input = self.inputs.is_empty().then_some(Input::None);
         let stages = self.stages;
@@ -457,7 +467,7 @@ impl<A: Application> Core<A> {
         }
         for input in self.inputs.drain(..).chain(no_input) {
             self.tree
-                .build(&mut self.context, info, time, input, |ui: blit::Ui<'_, A::Context>| {
+                .build(&mut self.context, time, input, |ui: blit::Ui<'_, A::Context>| {
                     self.app.build(ui)
                 });
             let desktop = self.context.as_mut();
@@ -498,9 +508,7 @@ impl<A: Application> Core<A> {
             self.context.as_mut().graphics.advance_idle();
             return Ok(Flow::Continue);
         }
-        let scale = self.scale().max(f32::EPSILON);
-        let info = FrameInfo::new(Size::new(physical.width as f32 / scale, physical.height as f32 / scale));
-        if matches!(self.build(info), Flow::Quit) {
+        if matches!(self.build(), Flow::Quit) {
             return Ok(Flow::Quit);
         }
         self.built_unpresented = true;
@@ -593,9 +601,7 @@ impl<A: Application> Core<A> {
         if !self.has_unpresented_work() && !self.built_unpresented {
             return Ok(Flow::Continue);
         }
-        let scale = self.scale().max(f32::EPSILON);
-        let info = FrameInfo::new(Size::new(size.width as f32 / scale, size.height as f32 / scale));
-        if matches!(self.build(info), Flow::Quit) {
+        if matches!(self.build(), Flow::Quit) {
             return Ok(Flow::Quit);
         }
         if !can_render {

@@ -2,12 +2,12 @@ use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::time::Duration;
 
 use blit::{
-    Axis, KeyboardEvent, Point, Rect, Scalar, Sides, Ui,
+    Axis, Context, KeyRoute, KeyboardEvent, Point, Rect, Scalar, Sides, Ui,
     input::{CursorIcon, Input, Key, Modifiers, MouseButton, TouchPhase},
 };
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-use crate::{Clipboard, Context, interact};
+use crate::{Clipboard, interact};
 
 const DEFAULT_MAX_UNDOS: usize = 100;
 const UNDO_GROUP_WINDOW: Duration = Duration::from_secs(1);
@@ -185,7 +185,10 @@ pub fn drive<C: Context + Clipboard, R: Copy>(
     if press.hovered || drag.active {
         ui.cursor(CursorIcon::Text);
     }
-    let editing = ui.interact(interact::keyboard(move |event| keymap(event, multiline)).require_focus(true));
+    let event = ui.keyboard(KeyRoute::Focused, move |event: KeyboardEvent<'_>| {
+        keymap(event, multiline).is_some()
+    });
+    let editing = event.and_then(|event| keymap(event, multiline));
     let mut focused = focus;
     if focused && editing == Some(Edit::Blur) {
         ui.clear_focus();
@@ -203,8 +206,8 @@ pub fn drive<C: Context + Clipboard, R: Copy>(
             _ => {}
         }
     }
-    let input_text = match ui.input() {
-        Input::Text(text) => text.as_str(),
+    let input_text = match event {
+        Some(KeyboardEvent::Text(text)) => text,
         _ => "",
     };
     // line moves start from the caret as drawn before the edit clears upstream
@@ -689,6 +692,7 @@ fn boundary(value: &str, offset: usize) -> usize {
         graphemes.prev_boundary(value, 0).ok().flatten().unwrap_or(0)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use blit::{Rect, Sides, Tree, Ui, input::CursorIcon};
@@ -711,7 +715,7 @@ mod tests {
 
     #[test]
     fn text_cursor_survives_hover_and_selection_drag() {
-        let mut tree = Tree::<TestContext>::default();
+        let mut tree = Tree::<TestContext>::new(blit::Size::uniform(200.0));
         let mut state = State::<f32>::new();
         let mut next = |input| {
             step(&mut tree, input, |ui: Ui<'_, TestContext>| {

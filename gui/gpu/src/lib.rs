@@ -916,7 +916,7 @@ impl Renderer {
                                     pass.set_pipeline(&self.image_pipeline);
                                     pass.set_bind_group(
                                         1,
-                                        &self.images.get(image.into()).unwrap().filter_bind_group,
+                                        &self.images.get(image.try_into().unwrap()).unwrap().filter_bind_group,
                                         &[],
                                     );
                                 }
@@ -1177,7 +1177,7 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn image_format(&self, handle: &ImageHandle) -> Option<wgpu::TextureFormat> {
-        self.images.get(handle.id().into()).map(|image| image.format)
+        self.images.get(handle.id().try_into().ok()?).map(|image| image.format)
     }
 
     #[doc(hidden)]

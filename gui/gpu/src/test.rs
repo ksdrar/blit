@@ -114,7 +114,7 @@ fn create_image_preserves_luma_in_r8_texture() {
         2,
         2,
     ));
-    let stored = renderer.images.get(luma.id().into()).unwrap();
+    let stored = renderer.images.get(luma.id().try_into().ok().unwrap()).unwrap();
     assert!(stored.luma);
     assert_eq!(stored.format, wgpu::TextureFormat::R8Unorm);
     let expanded = renderer.create_image(ImageData::new(
@@ -123,7 +123,7 @@ fn create_image_preserves_luma_in_r8_texture() {
         2,
         1,
     ));
-    let stored = renderer.images.get(expanded.id().into()).unwrap();
+    let stored = renderer.images.get(expanded.id().try_into().ok().unwrap()).unwrap();
     assert!(!stored.luma);
     assert_eq!(stored.format, wgpu::TextureFormat::Rgba8Unorm);
 }
