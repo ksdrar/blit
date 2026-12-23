@@ -82,7 +82,7 @@ impl<C: Context<Scalar = f32>> Interact<C> for Watch {
         seen
     }
 
-    fn capture(&self, _: &(), cx: &mut CaptureCx<'_, f32>) {
+    fn capture(&self, _: &mut (), cx: &mut CaptureCx<'_, f32>) {
         for contact in cx.contacts() {
             if (self.0)(&contact) {
                 cx.capture(contact.id);
@@ -117,11 +117,12 @@ fn render_inputs<O>(
     let mut inputs = inputs.into_iter();
     let mut input = inputs.next().unwrap_or(Input::None);
     let output = loop {
-        let output = tree.build(context, time, input, &mut build);
+        let mut output = None;
+        tree.build(context, time, input, |ui| output = Some(build(ui)));
         tree.layout(context);
         match inputs.next() {
             Some(next) => input = next,
-            None => break output,
+            None => break output.unwrap(),
         }
     };
     tree.paint(

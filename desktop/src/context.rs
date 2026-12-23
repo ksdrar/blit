@@ -17,7 +17,6 @@ pub struct DesktopContext<G> {
     pub quit: bool,
     pub(crate) clipboard: Option<Clipboard>,
     pub(crate) paste_requested: bool,
-    pub(crate) pending_paste: Option<String>,
     #[cfg(all(feature = "layer-shell", target_os = "linux"))]
     pub(crate) layer: Option<crate::layer::LayerControl>,
 }
@@ -41,7 +40,6 @@ impl<G: GraphicsBackend> DesktopContext<G> {
             quit: false,
             clipboard: None,
             paste_requested: false,
-            pending_paste: None,
             #[cfg(all(feature = "layer-shell", target_os = "linux"))]
             layer: None,
         }
@@ -77,10 +75,6 @@ impl<G: GraphicsBackend> blit_widget::Clipboard for DesktopContext<G> {
 
     fn request_paste(&mut self) {
         self.paste_requested = true;
-    }
-
-    fn paste(&self) -> Option<&str> {
-        self.pending_paste.as_deref()
     }
 }
 

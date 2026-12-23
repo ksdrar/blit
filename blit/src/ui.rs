@@ -279,9 +279,9 @@ impl<'ui, C: Context> Ui<'ui, C> {
         )
     }
 
-    /// fires once, `duration` after this node first calls it from this site or after a reset
+    /// fires once, `duration` seconds after this node first calls it from this site or after a reset
     #[track_caller]
-    pub fn timer(&self, duration: Duration) -> Timer<'ui> {
+    pub fn timer(&self, duration: f32) -> Timer<'ui> {
         TimerState::update(
             &self.state.timers,
             self.tree.time,
@@ -292,11 +292,11 @@ impl<'ui, C: Context> Ui<'ui, C> {
         )
     }
 
-    /// fires every `period`, counting from when this node first calls it from this site or from a reset
+    /// fires every `period` seconds, counting from when this node first calls it from this site or from a reset
     ///
     /// a zero `period` never fires
     #[track_caller]
-    pub fn interval(&self, period: Duration) -> Timer<'ui> {
+    pub fn interval(&self, period: f32) -> Timer<'ui> {
         TimerState::update(
             &self.state.timers,
             self.tree.time,
@@ -351,11 +351,16 @@ impl<'ui, C: Context> Ui<'ui, C> {
         self.tree.interaction.mouse_position
     }
 
-    /// the position of a contact in this frame
+    /// a contact in this frame, with `over` and `owned` evaluated for this node
     ///
     /// ended and cancelled contacts remain available until the next build
-    pub fn contact_position(&self, id: ContactId) -> Option<Point<C::Scalar>> {
-        self.tree.interaction.contact_position(id)
+    pub fn contact(&self, id: ContactId) -> Option<Contact<C::Scalar>> {
+        let tree = &*self.tree;
+        let range = tree
+            .slots
+            .old(self.id)
+            .map(|node| (node as u32, tree.old_nodes[node].subtree_end));
+        tree.interaction.contact(id, self.id, range)
     }
 
     /// drag thresholds configured on the [`Tree`]
@@ -393,6 +398,11 @@ impl<'ui, C: Context> Ui<'ui, C> {
     /// schedules another frame to be built
     pub fn request_frame(&mut self) {
         self.tree.request_frame();
+    }
+
+    /// discards this frame and rebuilds before painting
+    pub fn discard_frame(&mut self) {
+        self.tree.discarded = true;
     }
 
     /// temporary storage that stays usable while building this node

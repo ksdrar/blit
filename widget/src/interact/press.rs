@@ -1,9 +1,8 @@
-use blit::{
-    ContactId, ContactSource, Context, InteractCx, Phase,
-    input::{CursorIcon, MouseButton},
-};
+use blit::{ContactId, ContactSource, Context, InteractCx, Phase, builder, input::CursorIcon};
 
-blit::builder! {
+use super::Trigger;
+
+builder! {
     /// clicks and press feedback
     #[derive(Clone, Copy, Debug)]
     pub struct Interact {
@@ -14,6 +13,7 @@ blit::builder! {
         /// use `Some(CursorIcon::Default)` to force the default arrow
         #[into]
         cursor: Option<CursorIcon> = Some(CursorIcon::Pointer),
+        trigger: Trigger = Trigger::PRIMARY,
     }
 }
 
@@ -55,13 +55,10 @@ impl<C: Context> blit::Interact<C> for Interact {
         // one press at a time, deeper widgets claimed theirs first
         if !active {
             *press = None;
-            if let Some(contact) = cx.contacts().find(|contact| {
-                contact.phase == Phase::Started
-                    && matches!(
-                        contact.source,
-                        ContactSource::Touch(_) | ContactSource::Mouse(MouseButton::Primary)
-                    )
-            }) && cx.claim(contact.id)
+            if let Some(contact) = cx
+                .contacts()
+                .find(|contact| contact.phase == Phase::Started && self.trigger.matches(contact.source))
+                && cx.claim(contact.id)
             {
                 *press = Some(contact.id);
                 active = true;

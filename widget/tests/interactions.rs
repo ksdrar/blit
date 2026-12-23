@@ -29,11 +29,12 @@ fn step<O>(
     tree: &mut Tree<TestContext>,
     time: Duration,
     input: Input<f32>,
-    build: impl FnOnce(Ui<'_, TestContext>) -> O,
+    mut build: impl FnMut(Ui<'_, TestContext>) -> O,
 ) -> O {
-    let output = tree.build(&mut TestContext, time, input, build);
+    let mut output = None;
+    tree.build(&mut TestContext, time, input, |ui| output = Some(build(ui)));
     tree.layout(&mut TestContext);
-    output
+    output.unwrap()
 }
 
 fn pointer(id: Option<u64>, phase: TouchPhase, x: f32, y: f32) -> Input<f32> {
@@ -70,72 +71,13 @@ fn wheel(position: Point<f32>, delta: Point<f32>, continuous: bool, phase: Scrol
 }
 
 #[derive(Clone, Copy)]
-struct LongPress {
-    delay: Duration,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct LongPressResponse {
-    active: bool,
-    activated: bool,
-    deactivated: bool,
-    delta: Point<f32>,
-}
-
-impl<C: blit::Context<Scalar = f32>> Interact<C> for LongPress {
-    type State = bool;
-    type Response = LongPressResponse;
-
-    fn capture(&self, active: &bool, cx: &mut CaptureCx<'_, f32>) {
-        if *active || cx.contacts().any(|contact| contact.owned) {
-            return;
-        }
-        let slop = cx.slop().touch;
-        for contact in cx.contacts() {
-            if matches!(contact.phase, Phase::Ended | Phase::Cancelled) {
-                continue;
-            }
-            let dx = contact.position.x - contact.origin.x;
-            let dy = contact.position.y - contact.origin.y;
-            if dx * dx + dy * dy >= slop * slop {
-                continue;
-            }
-            let due = contact.started + self.delay;
-            if cx.time() >= due {
-                cx.capture(contact.id);
-                return;
-            }
-            cx.wake_at(due);
-        }
-    }
-
-    fn update(&self, active: &mut bool, cx: &mut InteractCx<'_, f32>) -> Self::Response {
-        let was_active = *active;
-        let Some(contact) = cx.contacts().find(|contact| contact.owned) else {
-            *active = false;
-            return LongPressResponse {
-                deactivated: was_active,
-                ..LongPressResponse::default()
-            };
-        };
-        *active = !matches!(contact.phase, Phase::Ended | Phase::Cancelled);
-        LongPressResponse {
-            active: *active,
-            activated: !was_active,
-            deactivated: !*active,
-            delta: contact.delta,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 struct Pinch;
 
 impl<C: blit::Context<Scalar = f32>> Interact<C> for Pinch {
     type State = bool;
     type Response = Option<f32>;
 
-    fn capture(&self, active: &bool, cx: &mut CaptureCx<'_, f32>) {
+    fn capture(&self, active: &mut bool, cx: &mut CaptureCx<'_, f32>) {
         if *active {
             return;
         }
@@ -175,7 +117,9 @@ fn presses() {
                 last_contact = press.contact.or(last_contact);
                 (
                     press,
-                    last_contact.and_then(|id| ui.contact_position(id)),
+                    last_contact
+                        .and_then(|id| ui.contact(id))
+                        .map(|contact| contact.position),
                     ui.mouse_position(),
                 )
             })
@@ -255,17 +199,18 @@ fn button_inside_scroll_clicks_or_cancels_on_pan() {
 #[test]
 fn drags_pick_contacts_by_axis_and_cancel_on_unmount() {
     let idle = drag::Response::default();
-    let dragging = |x, y, dx, dy| drag::Response {
+    let dragging = |contact, x, y, dx, dy| drag::Response {
         active: true,
         position: Point::new(x, y),
         delta: Point::new(dx, dy),
+        contact,
         ..idle
     };
-    let let_go = |x, y, dx, dy| drag::Response {
+    let let_go = |contact, x, y, dx, dy| drag::Response {
         active: false,
         deactivated: true,
         released: true,
-        ..dragging(x, y, dx, dy)
+        ..dragging(contact, x, y, dx, dy)
     };
     let mut tree = new_tree();
     let build = |mut ui: Ui<'_, TestContext>| {
@@ -281,18 +226,21 @@ fn drags_pick_contacts_by_axis_and_cancel_on_unmount() {
     next(Input::None);
     next(pointer(Some(1), Down, 10.0, 10.0));
     assert_eq!(next(pointer(Some(1), Move, 12.0, 10.0)), (idle, idle));
+    let first = next(pointer(Some(1), Move, 30.0, 10.0));
+    let contact = first.1.contact;
+    assert!(contact.is_some());
     let activated = drag::Response {
         activated: true,
-        ..dragging(30.0, 10.0, 20.0, 0.0)
+        ..dragging(contact, 30.0, 10.0, 20.0, 0.0)
     };
-    assert_eq!(next(pointer(Some(1), Move, 30.0, 10.0)), (idle, activated));
+    assert_eq!(first, (idle, activated));
     // a held drag ignores a second contact until the first ends
-    let held = dragging(30.0, 10.0, 0.0, 0.0);
+    let held = dragging(contact, 30.0, 10.0, 0.0, 0.0);
     assert_eq!(next(pointer(Some(2), Down, 50.0, 50.0)), (idle, held));
     assert_eq!(next(pointer(Some(2), Move, 80.0, 50.0)), (idle, held));
     assert_eq!(
         next(pointer(Some(1), Up, 35.0, 10.0)),
-        (idle, let_go(35.0, 10.0, 5.0, 0.0))
+        (idle, let_go(contact, 35.0, 10.0, 5.0, 0.0))
     );
     let taken = next(pointer(Some(2), Move, 90.0, 50.0));
     assert!(taken.1.activated && taken.1.active && taken.1.delta == Point::new(40.0, 0.0));
@@ -301,14 +249,14 @@ fn drags_pick_contacts_by_axis_and_cancel_on_unmount() {
     // vertical movement goes to the pan and stays there
     next(pointer(Some(3), Down, 10.0, 10.0));
     let panned = next(pointer(Some(3), Move, 10.0, 30.0));
-    assert!(panned.0.activated && panned.1 == idle);
+    assert!(panned.0.activated && panned.0.contact.is_some() && panned.1 == idle);
     assert_eq!(
         next(pointer(Some(3), Move, 60.0, 30.0)),
-        (dragging(60.0, 30.0, 50.0, 0.0), idle)
+        (dragging(panned.0.contact, 60.0, 30.0, 50.0, 0.0), idle)
     );
     let cancelled = drag::Response {
         released: false,
-        ..let_go(60.0, 30.0, 0.0, 0.0)
+        ..let_go(None, 60.0, 30.0, 0.0, 0.0)
     };
     assert_eq!(next(Input::Cancel), (cancelled, idle));
 
@@ -587,40 +535,100 @@ fn focus_follows_presses_taps_and_scroll_captures() {
 fn long_press_and_drag_inside_vertical_scroll() {
     let mut tree = new_tree();
     let mut scroll_state = ScrollState::<f32>::new();
-    let delay = Duration::from_millis(500);
+    let delay = 0.5;
     let mut frame = |ms, input| {
-        let (press, long) = step(&mut tree, Duration::from_millis(ms), input, |ui| {
+        let (press, long, position) = step(&mut tree, Duration::from_millis(ms), input, |ui| {
             let scroll = Scroll::new(&mut scroll_state).begin(ui);
             let mut content = scroll.content();
             content.fit(Fit::exact(Size::new(200.0, 1000.0)));
             let mut item = content.layout(()).into_child().ui();
             item.fit(Fit::exact(Size::new(200.0, 200.0)));
-            (item.interact(interact::press()), item.interact(LongPress { delay }))
+            let press = item.interact(interact::press());
+            let long = item.interact(interact::long_press().duration(delay));
+            let position = long
+                .contact
+                .and_then(|id| item.contact(id))
+                .map(|contact| contact.position);
+            (press, long, position)
         });
-        (press, long, scroll_state.offset, tree.next_wake())
+        (press, long, position, scroll_state.offset, tree.next_wake())
     };
     frame(0, Input::None);
     frame(0, Input::None);
 
     // timer captures, cancels press same frame, and subsequent vertical drag moves item instead of scrolling
-    let (press, long, _, _) = frame(100, pointer(Some(1), Down, 50.0, 100.0));
+    let (press, long, _, _, _) = frame(100, pointer(Some(1), Down, 50.0, 100.0));
     assert!(press.active && !long.active);
-    assert_eq!(frame(100, Input::None).3, Some(Duration::from_millis(600)));
+    assert_eq!(frame(100, Input::None).4, Some(Duration::from_millis(600)));
 
-    let (press, long, offset, _) = frame(600, Input::None);
+    let (press, long, _, offset, _) = frame(600, Input::None);
     assert!(long.activated && long.active && press.deactivated && !press.active && offset == 0.0);
-    let (_, long, offset, _) = frame(616, pointer(Some(1), Move, 50.0, 40.0));
-    assert!(long.active && long.delta == Point::new(0.0, -60.0) && offset == 0.0);
-    let (press, long, offset, _) = frame(632, pointer(Some(1), Up, 50.0, 40.0));
-    assert!(!press.clicked && long.deactivated && !long.active && offset == 0.0);
+    let (_, long, position, offset, _) = frame(616, pointer(Some(1), Move, 50.0, 40.0));
+    assert!(long.active && position == Some(Point::new(50.0, 40.0)) && offset == 0.0);
+    let (press, long, _, offset, _) = frame(632, pointer(Some(1), Up, 50.0, 40.0));
+    assert!(!press.clicked && long.deactivated && long.released && !long.active && offset == 0.0);
 
     // dragging past slop before the timer lets scroll capture and cancels both
     assert!(frame(700, pointer(Some(2), Down, 50.0, 100.0)).0.active);
-    let (press, long, offset, _) = frame(750, pointer(Some(2), Move, 50.0, 70.0));
+    let (press, long, _, offset, _) = frame(750, pointer(Some(2), Move, 50.0, 70.0));
     assert!(press.deactivated && !press.active && !long.active && offset > 0.0);
-    let (press, long, _, _) = frame(1300, Input::None);
+    let (press, long, _, _, _) = frame(1300, Input::None);
     assert!(!press.active && !long.active);
     frame(1316, pointer(Some(2), Up, 50.0, 70.0));
+
+    // leaving the widget and returning before the deadline disqualifies the long press
+    let mut tree = new_tree();
+    let mut next = |ms, input| {
+        step(&mut tree, Duration::from_millis(ms), input, |mut ui| {
+            let long = ui.interact(interact::long_press().duration(delay));
+            let press = ui.layout(()).into_child().ui().interact(interact::press());
+            (long, press)
+        })
+    };
+    next(0, Input::None);
+    assert!(!next(100, pointer(Some(1), Down, 50.0, 50.0)).0.active);
+    assert!(!next(200, pointer(Some(1), Move, 250.0, 50.0)).0.active);
+    assert!(!next(300, pointer(Some(1), Move, 50.0, 50.0)).0.active);
+    assert!(!next(700, Input::None).0.active);
+    assert!(!next(716, pointer(Some(1), Up, 50.0, 50.0)).0.active);
+
+    // long press on a parent still fires over a pressable child and cancels the child press
+    let (long, press) = next(800, pointer(Some(2), Down, 50.0, 50.0));
+    assert!(!long.active && press.active);
+    let (long, press) = next(1300, Input::None);
+    assert!(long.activated && long.active && press.deactivated && !press.active);
+    let (long, press) = next(1316, pointer(Some(2), Up, 50.0, 50.0));
+    assert!(long.released && !press.clicked);
+
+    // Ui::contact checks hit against the previous tree so parent sees over == true before building children
+    let mut tree = new_tree();
+    let mut over = None;
+    let mut next = |input| {
+        step(&mut tree, Duration::ZERO, input, |mut ui| {
+            let press = ui.interact(interact::press());
+            over = press.contact.and_then(|id| ui.contact(id)).map(|contact| contact.over);
+            ui.layout(()).into_child().insert(());
+        })
+    };
+    next(Input::None);
+    next(pointer(Some(1), Down, 50.0, 50.0));
+    assert_eq!(over, Some(true));
+
+    // child drag capturing a contact does not leave stale pending state that drops the next long press
+    let mut tree = new_tree();
+    let mut next = |ms, input| {
+        step(&mut tree, Duration::from_millis(ms), input, |mut ui| {
+            let long = ui.interact(interact::long_press().duration(delay));
+            let drag = ui.layout(()).into_child().ui().interact(interact::drag());
+            (long, drag)
+        })
+    };
+    next(0, Input::None);
+    next(100, pointer(Some(1), Down, 50.0, 50.0));
+    assert!(next(120, pointer(Some(1), Move, 100.0, 50.0)).1.active);
+    next(140, pointer(Some(1), Up, 100.0, 50.0));
+    next(200, pointer(Some(2), Down, 50.0, 50.0));
+    assert!(next(700, Input::None).0.activated);
 }
 
 #[test]

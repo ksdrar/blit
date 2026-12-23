@@ -354,7 +354,12 @@ fn scrollbar_input<C: Context>(
 /// wheel scrolling and touch panning over the content
 fn content_input<C: Context>(ui: &mut Ui<'_, C>, axis: Axis, coasting: bool) -> interact::scroll::Response {
     let scroll = ui.interact(interact::scroll().axis(axis));
-    let pan = ui.interact(interact::drag().axis(axis).touch_only(true).on_press(coasting));
+    let pan = ui.interact(
+        interact::drag()
+            .axis(axis)
+            .trigger(interact::Trigger::TOUCH)
+            .on_press(coasting),
+    );
     if !pan.active && !pan.deactivated {
         return scroll;
     }
@@ -455,10 +460,7 @@ fn animate<C: Context>(
     let target = match request.target {
         // the widget that holds the content turns a node goal into an offset first
         Goal::None | Goal::Node(_) => return,
-        _ if !viewport_known => {
-            ui.request_frame();
-            return;
-        }
+        _ if !viewport_known => return,
         Goal::Offset(offset) => offset,
     };
     request.target = Goal::Offset(target);
@@ -475,7 +477,7 @@ fn animate<C: Context>(
     let animator = request
         .animator
         .get_or_insert_with(|| Animator::new([state.offset], Animation::default()));
-    animator.advance([goal], [true], animation, ui.time(), true);
+    animator.advance([goal], [true], animation, ui.time());
     let offset = animator.clamp(0, C::Scalar::ZERO, maximum, ui.time());
     if animator.is_active() {
         state.offset = offset;

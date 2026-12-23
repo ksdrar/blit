@@ -42,6 +42,7 @@ pub enum Input<T> {
         phase: ScrollPhase,
     },
     Text(String),
+    Paste(String),
     Key(KeyInput),
     /// the effective keyboard modifier set changed
     ///

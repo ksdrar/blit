@@ -88,7 +88,6 @@ impl<A: Application> Parked<A> {
         desktop.clipboard = None;
         desktop.layer = None;
         desktop.window = None;
-        desktop.pending_paste = None;
         desktop.paste_requested = false;
         desktop.quit = false;
         desktop.profiler = Default::default();
@@ -378,7 +377,7 @@ impl<A: Application> Core<A> {
             }
             Event::TasksReady => self.executor.run_ready(&mut self.context, &mut self.app),
             Event::Paste(text) => {
-                self.context.as_mut().pending_paste = Some(text);
+                self.push_input(Input::Paste(text));
                 true
             }
         };
@@ -418,7 +417,7 @@ impl<A: Application> Core<A> {
     /// (for example a Wayland frame callback answered late, or never while the output is
     /// DPMS-off) from work that has already been presented
     pub(crate) fn has_unpresented_work(&mut self) -> bool {
-        self.has_pending_build() || self.context.as_mut().pending_paste.is_some() || self.context.as_mut().quit
+        self.has_pending_build() || self.context.as_mut().quit
     }
 
     /// whether a presenting redraw should run now: pending build work or an unpresented
@@ -471,7 +470,6 @@ impl<A: Application> Core<A> {
                     self.app.build(ui)
                 });
             let desktop = self.context.as_mut();
-            desktop.pending_paste = None;
             desktop.profiler.mark(stages.build, || self.started_at.elapsed());
             if desktop.quit {
                 desktop.profiler.cancel_frame();
