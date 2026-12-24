@@ -14,12 +14,17 @@ builder! {
         #[into]
         axis: Option<Axis> = None,
         trigger: Trigger = Trigger::PRIMARY,
-        /// pointer cursor requested while hovered or holding a mouse drag
+        /// pointer cursor requested while hovered over the widget
         ///
         /// None emits no request, so a hovered ancestor can still request its own cursor;
         /// use `Some(CursorIcon::Default)` to force the default arrow
         #[into]
-        cursor: Option<CursorIcon> = Some(CursorIcon::Grabbing),
+        cursor: Option<CursorIcon> = Some(CursorIcon::Grab),
+        /// pointer cursor requested while a mouse button is held or dragging
+        ///
+        /// None emits no request for the held gesture
+        #[into]
+        active_cursor: Option<CursorIcon> = Some(CursorIcon::Grabbing),
         /// starts the drag as the press lands, without waiting for movement or letting the widgets inside see it
         on_press: bool = false,
     }
@@ -89,7 +94,8 @@ impl<C: Context> blit::Interact<C> for Interact {
         let was_active = *active;
         let Some(contact) = cx.contacts().find(|contact| contact.owned) else {
             *active = false;
-            self.request_cursor(cx, false);
+            let mouse_holding = self.mouse_holding(cx);
+            self.request_cursor(cx, mouse_holding);
             // a contact this widget lost ends the drag without a release
             return Response {
                 deactivated: was_active,
@@ -99,8 +105,9 @@ impl<C: Context> blit::Interact<C> for Interact {
         // a release past the threshold starts and ends in one update
         *active = !matches!(contact.phase, Phase::Ended | Phase::Cancelled);
         let released = contact.phase == Phase::Ended;
-        let mouse_active = *active && matches!(contact.source, ContactSource::Mouse(_));
-        self.request_cursor(cx, mouse_active);
+        let mouse_holding = matches!(contact.source, ContactSource::Mouse(_))
+            && !matches!(contact.phase, Phase::Ended | Phase::Cancelled);
+        self.request_cursor(cx, mouse_holding);
         Response {
             active: *active,
             activated: !was_active,
@@ -121,13 +128,28 @@ impl<C: Context> blit::Interact<C> for Interact {
 }
 
 impl Interact {
-    fn request_cursor<T: Scalar>(&self, cx: &mut InteractCx<'_, T>, mouse_active: bool) {
-        let mouse_trigger = self
-            .trigger
-            .intersects(Trigger::LEFT | Trigger::RIGHT | Trigger::MIDDLE);
-        if let Some(cursor) = self.cursor
-            && (mouse_active || (cx.hovered() && mouse_trigger))
-        {
+    fn accepts_mouse(&self) -> bool {
+        self.trigger
+            .intersects(Trigger::LEFT | Trigger::RIGHT | Trigger::MIDDLE)
+    }
+
+    fn mouse_holding<T: Scalar>(&self, cx: &InteractCx<'_, T>) -> bool {
+        self.accepts_mouse()
+            && cx.contacts().any(|contact| {
+                matches!(contact.source, ContactSource::Mouse(_))
+                    && !matches!(contact.phase, Phase::Ended | Phase::Cancelled)
+            })
+    }
+
+    fn request_cursor<T: Scalar>(&self, cx: &mut InteractCx<'_, T>, mouse_holding: bool) {
+        let cursor = if mouse_holding {
+            self.active_cursor
+        } else if cx.hovered() && self.accepts_mouse() {
+            self.cursor
+        } else {
+            None
+        };
+        if let Some(cursor) = cursor {
             cx.cursor(cursor);
         }
     }
@@ -150,7 +172,7 @@ mod tests {
     };
 
     #[test]
-    fn drag_requests_grabbing_cursor() {
+    fn drag_requests_grab_and_grabbing_cursors() {
         let mut tree = crate::test::tree();
         let mut next = |input| {
             step(&mut tree, input, |ui: Ui<'_, TestContext>| {
@@ -163,7 +185,7 @@ mod tests {
             tree.cursor()
         };
         assert_eq!(next(Input::None), CursorIcon::Default);
-        assert_eq!(next(pointer(None, Move, 10.0, 10.0)), CursorIcon::Grabbing);
+        assert_eq!(next(pointer(None, Move, 10.0, 10.0)), CursorIcon::Grab);
         assert_eq!(next(pointer(None, Move, 60.0, 60.0)), CursorIcon::Default);
         assert_eq!(next(pointer(None, Down, 10.0, 10.0)), CursorIcon::Grabbing);
         assert_eq!(next(pointer(None, Move, 10.0, 10.0)), CursorIcon::Grabbing);
@@ -171,6 +193,10 @@ mod tests {
         // a captured mouse drag keeps its cursor even when the pointer leaves
         assert_eq!(next(pointer(None, Move, 60.0, 60.0)), CursorIcon::Grabbing);
         assert_eq!(next(pointer(None, Up, 60.0, 60.0)), CursorIcon::Default);
+        // releasing inside returns to the hover cursor
+        assert_eq!(next(pointer(None, Move, 10.0, 10.0)), CursorIcon::Grab);
+        assert_eq!(next(pointer(None, Down, 10.0, 10.0)), CursorIcon::Grabbing);
+        assert_eq!(next(pointer(None, Up, 10.0, 10.0)), CursorIcon::Grab);
     }
 
     #[test]
@@ -182,7 +208,7 @@ mod tests {
                 root.child()
                     .item(Rect::new(0.0, 0.0, 50.0, 50.0))
                     .ui()
-                    .interact(interact::drag().cursor(None));
+                    .interact(interact::drag().cursor(None).active_cursor(None));
             });
             tree.cursor()
         };
